@@ -334,7 +334,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
       else run("insert into products (branch_id, code, name, unit, price, source, active, category, sort_order, barcode, market) values (null,?,?,?,?,'tong',?,?,?,?,?)", code, name, unit, price, active, category, so, barcode, market); } return { ok: true, count: list.length }; });
   }
 
-  const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
+  const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2', '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://x');
     const send = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(data)); };
