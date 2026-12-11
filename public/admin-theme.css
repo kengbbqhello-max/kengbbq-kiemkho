@@ -1,0 +1,18 @@
+/* QL Nhân Sự: màu be chủ đạo, nâu và cam đất. Chỉ trang admin nạp file này; KẺNG NV giữ bảng màu cũ. */
+:root{--bg:#eddcc2;--fill:#e2cdab;--line:#d6bc96;--card:#f8f0e2;--text:#3a261a;--muted:#86684a;
+--brand:#b5562b;--brand-weak:#f0d9bf;--flame:#c8683a;--flame-700:#a9501f;
+--grad-btn:linear-gradient(135deg,#d07a4a,#b5562b);--grad:linear-gradient(135deg,#d07a4a,#8f4a28);
+--grad-side:linear-gradient(180deg,#e3c9a0,#d2b184)}
+body{background:var(--bg)}
+.side,.side *{color:#4a3020 !important}
+.side nav a:hover{background:rgba(255,255,255,.35)}
+.side small,.side .sub{color:#7a5a3c !important}
+.side nav a.active,.side nav a.on,.side nav a[aria-current]{background:#fbf3e6;box-shadow:inset 3px 0 0 #b5562b}
+.tile.accent{background:linear-gradient(180deg,#f8f0e2,#f2d6b6);border-color:rgba(181,86,43,.4)}
+.tile.accent .big{color:#a9501f}
+/* Chấm điểm: ô được chọn đậm, chữ trắng, dễ phân biệt với ô chưa chọn */
+.ev-chips button.on{color:#fff !important;font-weight:800;border-color:transparent !important;box-shadow:0 4px 10px -4px rgba(58,38,26,.55) !important;transform:scale(1.06)}
+.ev-chips button.on.sc-a{background:#2f7a3f !important}
+.ev-chips button.on.sc-b{background:#6b9a2f !important}
+.ev-chips button.on.sc-c{background:#d28a1c !important}
+.ev-chips button.on.sc-d{background:#c0432b !important}

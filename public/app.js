@@ -1,0 +1,257 @@
+// KIỂM KHO CN (Kẻng BBQ): nhập hàng, kiểm kho cuối ngày, tồn kho, xuất dùng, hủy hàng. Giao diện dùng chung bộ style của Kẻng.
+import { $, $$, api, post, esc, vnd, num, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T } from '/core.js';
+import { buildXlsx } from '/xlsx-lite.js';
+
+const me = { user: null, chain: false, mgr: false, demo: false, branches: [] };
+const ROLE = { quanly: 'Quản lý', leader: 'Leader', nhanvien: 'Nhân viên' };
+const SOL = { huy: 'Hủy bỏ', doitra: 'Đổi trả nhà cung cấp', giamgia: 'Giảm giá bán nhanh', noibo: 'Dùng nội bộ' };
+const WST = { cho: ['Chờ duyệt', 'warn'], duyet: ['Đã duyệt', 'ok'], tu_choi: ['Từ chối', 'bad'] };
+const multi = () => me.branches.length > 1 && !me.user.branch_id;
+const canWrite = () => !!me.user.branch_id;
+const hm = ts => new Date(ts).toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const sheet = (name, cols, rows) => ({ name, columns: cols.map(([label, type]) => ({ label, type })), header: cols.map(c => c[0]), rows });
+const xlsx = (file, sheets) => download(new Blob([buildXlsx(sheets)], { type: XLSX_T }), file);
+const viewOnly = () => canWrite() ? '' : `<div class="notice">${ic('alert')} Tài khoản tổng chỉ xem. Muốn thao tác, hãy đăng nhập tài khoản của chi nhánh.</div>`;
+const CAT = c => c || 'Chưa phân loại';
+// Chèn dòng tiêu đề phân loại mỗi khi nhóm đổi (danh sách đã được server sắp theo phân loại). wrap(tiêu đề) trả về HTML của dòng tiêu đề.
+const grouped_ = (list, row, head) => { let last = null; return list.map(x => { const h = x.category !== last ? head(CAT(x.category)) : ''; last = x.category; return h + row(x); }).join(''); };
+const opts = (list, sel) => list.map(p => `<option value="${p.id ?? p.product_id}" ${String(p.id ?? p.product_id) === String(sel) ? 'selected' : ''}>${p.category ? esc(p.category) + ' · ' : ''}${esc(p.name)} (${esc(p.unit)})</option>`).join('');
+
+// ================= TỔNG QUAN =================
+async function tongQuan(el) {
+  const [d, low] = await Promise.all([api('/api/overview'), api('/api/low')]), mgr = me.chain; // số liệu tiền và tổng chuỗi: chỉ quản lý chuỗi
+  const card = b => `<div class="card"><h2>${gi('store')} ${esc(b.name)}</h2>
+    <ul class="list"><li><div><b>Kiểm kho hôm nay</b></div><span class="badge ${b.check === 'chot' ? 'ok' : 'warn'}">${b.check === 'chot' ? 'Đã chốt' : 'Chưa chốt'}</span></li>
+    <li><div><b>Phiếu nhập hôm nay</b></div><b>${b.receipts_today}</b></li>
+    <li><div><b>Phiếu hủy chờ duyệt</b></div><span class="badge ${b.waste_pending ? 'bad' : ''}">${b.waste_pending}</span></li>
+    <li><div><b>Số mặt hàng trong kho</b></div><b>${b.items}</b></li>
+    ${mgr ? `<li><div><b>Trị giá tồn kho</b><div class="muted">tính bằng giá nhập${b.no_price ? ` · ${b.no_price} mặt hàng chưa có giá` : ''}</div></div><b>${vnd(b.stock_value)}</b></li><li><div><b>Xuất dùng 7 ngày qua</b></div><b>${vnd(b.used_7d)}</b></li>` : ''}</ul></div>`;
+  el.innerHTML = `<div class="page-head"><div><h1>Tổng quan kho</h1><div class="upd">Hôm nay ${dmyFull(d.today)}</div></div></div>${viewOnlyTong()}
+    ${mgr && d.branches.length > 1 ? `<div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Tổng trị giá tồn kho</span></div><div class="big">${vnd(d.branches.reduce((s, b) => s + b.stock_value, 0))}</div><div class="muted">${d.branches.length} chi nhánh · giá nhập</div></div>
+      <div class="tile"><div class="kh">${gi('table')}<span>Xuất dùng 7 ngày</span></div><div class="big">${vnd(d.branches.reduce((s, b) => s + b.used_7d, 0))}</div></div>
+      <div class="tile ${d.branches.some(b => b.check !== 'chot') ? 'warn' : ''}"><div class="kh">${gi('checkc')}<span>Đã chốt kiểm kho hôm nay</span></div><div class="big">${d.branches.filter(b => b.check === 'chot').length}/${d.branches.length}</div></div></div>` : ''}
+    ${lowCard(low)}
+    <div class="grid2">${d.branches.map(card).join('') || '<div class="card empty">Chưa có chi nhánh nào. Hãy tạo chi nhánh ở KẺNG BBQ TỔNG.</div>'}</div>`;
+}
+const lowTable = list => `<div class="table-wrap"><table><thead><tr>${new Set(list.map(x => x.branch_id)).size > 1 ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th></tr></thead><tbody>${list.map(x => `<tr>${new Set(list.map(y => y.branch_id)).size > 1 ? `<td>${esc(x.branch)}</td>` : ''}<td><b>${esc(x.name)}</b></td><td class="num">${num(x.qty)} ${esc(x.unit)}</td><td class="num">${num(x.min)}</td></tr>`).join('')}</tbody></table></div>`;
+const lowCard = list => list.length ? `<div class="card" style="border-color:rgba(192,86,42,.6)"><h2>${gi('alert')} Cần nhập hàng (${list.length} mặt hàng dưới tồn min)</h2>${lowTable(list)}<p style="margin:10px 0 0"><a href="#/can-nhap">Xem danh sách cần nhập, chia theo nguồn</a></p></div>` : '';
+const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng chỉ xem. Dùng ô "Chi nhánh" phía trên để xem từng chi nhánh hoặc cả chuỗi.</div>' : '';
+
+// ================= NHẬP HÀNG =================
+async function nhapHang(el) {
+  const [from, to] = [addDays(today(), -13), today()], draw = async () => {
+    const list = await api(`/api/receipts?from=${from}&to=${to}`);
+    el.innerHTML = `<div class="page-head"><div><h1>Nhập hàng</h1><div class="upd">Quét QR trên bill Kho Tổng xuất hoặc nhập tay. Phiếu 14 ngày gần nhất.</div></div>
+      ${canWrite() ? `<div class="row" style="flex:0 0 auto"><button id="qr">${ic('qr')} Quét QR bill</button><button class="primary" id="hand">${ic('plus')} Nhập tay</button></div>` : ''}</div>${viewOnly()}
+      ${list.length ? list.map(r => `<div class="card"><div class="row" style="align-items:center"><div><b>${dow(r.date)} ${dmyFull(r.date)} · ${hm(r.created_at)}</b> <span class="badge ${r.source === 'qr' ? 'ok' : ''}">${r.source === 'qr' ? 'Bill ' + esc(r.code) : 'Nhập tay'}</span>${multi() ? ` <span class="badge">${esc(r.branch)}</span>` : ''}<div class="muted">Người nhập: ${esc(r.by)}${r.note ? ' · ' + esc(r.note) : ''}</div></div>
+        ${me.mgr ? `<div style="text-align:right"><b>${vnd(r.items.reduce((s, i) => s + i.value, 0))}</b></div>` : ''}</div>
+        <div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Số lượng</th>${me.mgr ? '<th class="num">Giá nhập</th><th class="num">Thành tiền</th>' : ''}</tr></thead><tbody>${r.items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.qty)} ${esc(i.unit)}</td>${me.mgr ? `<td class="num">${vnd(i.price)}</td><td class="num">${vnd(i.value)}</td>` : ''}</tr>`).join('')}</tbody></table></div></div>`).join('') : '<div class="card empty">Chưa có phiếu nhập nào.</div>'}`;
+    $('#hand', el)?.addEventListener('click', () => handForm(draw)); $('#qr', el)?.addEventListener('click', () => scanBox(draw));
+  };
+  await draw();
+}
+async function handForm(done) {
+  const products = await api('/api/products'); if (!products.length) return toast('Chưa có sản phẩm nào để nhập', true);
+  const d = modal(`<h2>Nhập hàng tay</h2><form id="f"><div id="ls"></div><p><button type="button" id="add">${ic('plus')} Thêm dòng</button></p>
+    <p><label>Ghi chú</label><input id="n" maxlength="300" placeholder="Ví dụ: hàng chợ, nhà cung cấp…"></p>${me.mgr ? '<p class="muted">Để trống giá thì dùng giá nhập gần nhất. Điền giá để cập nhật giá nhập.</p>' : ''}
+    <div class="row"><button type="button" data-close>Hủy</button><button class="primary">Nhập kho</button></div></form>`);
+  const line = () => { const r = document.createElement('div'); r.className = 'rline' + (me.mgr ? '' : ' nv');
+    r.innerHTML = `<select class="s">${opts(products)}</select><input class="q" type="number" step="any" min="0" placeholder="Số lượng" inputmode="decimal" required>${me.mgr ? '<input class="p" type="number" step="1" min="0" placeholder="Giá nhập" inputmode="numeric">' : ''}<button type="button" class="icon-btn" aria-label="Xóa dòng">${ic('x')}</button>`;
+    $('button', r).onclick = () => { if ($$('.rline', d).length > 1) r.remove(); }; $('#ls', d).append(r); };
+  line(); $('#add', d).onclick = line;
+  $('#f', d).onsubmit = safe(async e => { e.preventDefault();
+    const items = $$('.rline', d).map(r => ({ product_id: Number($('.s', r).value), qty: $('.q', r).value, ...(me.mgr ? { price: $('.p', r).value } : {}) }));
+    await post('/api/receipts', { items, note: $('#n', d).value }); d.close(); toast('Đã nhập kho'); done(); });
+}
+function scanBox(done) {
+  const d = modal(`<h2>Quét QR bill nhập hàng</h2><video class="vid" id="v" playsinline muted hidden></video><p class="muted" id="msg">Đang mở camera…</p>
+    <p><label>Hoặc dán nội dung mã QR của bill</label><textarea id="t" placeholder='{"code":"XK-…"}'></textarea></p>
+    ${me.demo ? '<p><button type="button" id="demo">Lấy bill mẫu (chỉ bản demo)</button></p>' : ''}
+    <div class="row"><button type="button" data-close>Đóng</button><button class="primary" id="ok">Nhập từ nội dung dán</button></div>`);
+  let stream, timer, busy = false;
+  const stop = () => { clearInterval(timer); stream?.getTracks().forEach(t => t.stop()); };
+  d.addEventListener('close', stop);
+  const send = safe(async text => { if (busy) return; busy = true; try { const r = await post('/api/receipts/scan', { text }); stop(); d.close(); toast(`Đã nhập bill ${r.code} (${r.count} mặt hàng)`); done(); } catch (e) { toast(e.message, true); setTimeout(() => (busy = false), 2500); } });
+  $('#ok', d).onclick = () => send($('#t', d).value);
+  $('#demo', d)?.addEventListener('click', safe(async () => { $('#t', d).value = (await api('/api/demo/bill')).text; }));
+  (async () => {
+    const msg = $('#msg', d);
+    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) return (msg.textContent = 'Trình duyệt này chưa hỗ trợ quét QR bằng camera. Hãy dùng Chrome trên điện thoại Android hoặc máy tính, hoặc dán nội dung mã vào ô bên dưới.');
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }); const v = $('#v', d); v.srcObject = stream; v.hidden = false; await v.play(); msg.textContent = 'Đưa mã QR trên bill vào khung hình.';
+      const det = new BarcodeDetector({ formats: ['qr_code'] }); timer = setInterval(async () => { try { const c = await det.detect(v); if (c[0]) send(c[0].rawValue); } catch {} }, 400);
+    } catch { msg.textContent = 'Không mở được camera (chưa cho phép hoặc không có camera). Hãy dán nội dung mã vào ô bên dưới.'; }
+  })();
+}
+
+// ================= CẦN NHẬP HÀNG =================
+async function canNhap(el) {
+  const list = await api('/api/low'), multiB = new Set(list.map(x => x.branch_id)).size > 1;
+  const sect = (title, icon, note, items) => `<div class="card"><h2>${gi(icon)} ${title} <span class="badge ${items.length ? 'bad' : 'ok'}">${items.length} mặt hàng</span></h2><p class="muted" style="margin-top:-4px">${note}</p>
+    ${items.length ? `<div class="table-wrap"><table><thead><tr>${multiB ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th><th class="num">Dự kiến mua</th></tr></thead><tbody>${grouped_(items, x => `<tr>${multiB ? `<td>${esc(x.branch)}</td>` : ''}<td><b>${esc(x.name)}</b> <span class="muted">${esc(x.code)}</span></td><td class="num">${num(x.qty)} ${esc(x.unit)}</td><td class="num">${num(x.min)}</td><td class="num"><input class="q plan" type="number" step="any" min="0" inputmode="decimal" data-p="${x.product_id}" data-v="${x.plan ?? ''}" value="${x.plan ?? ''}" placeholder="Số lượng" ${canWrite() ? '' : 'disabled'} aria-label="Dự kiến mua ${esc(x.name)}"> <span class="muted">${esc(x.unit)}</span></td></tr>`, c => `<tr class="cat"><td colspan="5">${esc(c)}</td></tr>`)}</tbody></table></div>` : '<p class="empty">Không có hàng nào cần nhập.</p>'}</div>`;
+  el.innerHTML = `<div class="page-head"><div><h1>Cần nhập hàng</h1><div class="upd">Hàng đang dưới tồn min, chia theo nơi lấy hàng. Điền số lượng dự kiến mua rồi bấm Lưu, không cần điền đủ mọi dòng.</div></div>${list.length ? `<div class="row" style="flex:0 0 auto"><button id="xl">Xuất Excel</button>${canWrite() ? `<button class="primary" id="sv">${ic('save')} Lưu dự kiến mua</button>` : ''}</div>` : ''}</div>${viewOnly()}
+    ${sect('Nhập từ Kho Tổng', 'truck', 'Hàng của Kho Tổng: đặt hàng ở Kho Tổng, khi có bill thì quét QR để nhập kho.', list.filter(x => x.source === 'tong'))}
+    ${sect('Chi nhánh tự mua', 'cart', 'Hàng chi nhánh tự thêm: tự mua ngoài rồi nhập tay vào kho.', list.filter(x => x.source === 'cn'))}`;
+  $('#xl', el)?.addEventListener('click', () => xlsx(`can-nhap-hang-${today()}.xlsx`, [sheet('Can_nhap', [['Nguồn', 'text'], ['Chi nhánh', 'text'], ['Phân loại', 'text'], ['Mặt hàng', 'text'], ['Đơn vị', 'text'], ['Tồn', 'qty'], ['Tồn min', 'qty'], ['Dự kiến mua', 'qty']], list.map(x => [x.source === 'tong' ? 'Kho Tổng' : 'Chi nhánh tự mua', x.branch, CAT(x.category), x.name, x.unit, x.qty, x.min, x.plan]))]));
+  $('#sv', el)?.addEventListener('click', safe(async () => { // chỉ gửi những ô đã đổi so với lần lưu trước (sửa hoặc xóa trắng đều được)
+    const items = $$('.plan', el).filter(i => i.value !== i.dataset.v).map(i => ({ product_id: Number(i.dataset.p), qty: i.value })); if (!items.length) return toast('Chưa có thay đổi nào để lưu');
+    const r = await post('/api/plan', { items }); $$('.plan', el).forEach(i => (i.dataset.v = i.value)); toast(`Đã lưu ${r.saved} dòng${r.cleared ? `, xóa ${r.cleared} dòng` : ''}`); }));
+}
+
+// ================= KIỂM KHO =================
+async function kiemKho(el) {
+  const d = await api('/api/check'), done = d.status === 'chot', edit = canWrite() && !done, mgr = me.mgr, vals = new Map(d.lines.map(l => [l.product_id, l.actual]));
+  const counted = () => [...vals.values()].filter(v => v !== null && v !== '').length;
+  el.innerHTML = `<div class="page-head"><div><h1>Kiểm kho cuối ngày</h1><div class="upd">${dow(d.date)} ${dmyFull(d.date)} · ${done ? `đã chốt lúc ${hm(d.closed_at)} bởi ${esc(d.closed_by)}` : 'đếm số thực tế từng mặt hàng, hết hàng thì nhập 0'}</div></div>
+    <div class="row" style="flex:0 0 auto">${done && canWrite() && mgr ? `<button id="reopen">${ic('undo')} Mở lại phiếu</button>` : ''}${edit ? `<button id="save">Lưu nháp</button><button class="primary" id="close">${ic('checkc')} Chốt kiểm kho</button>` : ''}${done && mgr ? `<button id="xl">Xuất Excel</button>` : ''}</div></div>${viewOnly()}
+    ${edit ? `<p class="muted" id="prog"></p>` : ''}${done ? '' : ''}
+    ${d.lines.length ? (done && mgr ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Tồn đầu</th><th class="num">Nhập</th><th class="num">Hủy</th><th class="num">Thực tế</th><th class="num">Xuất dùng</th><th class="num">Giá trị dùng</th></tr></thead>
+      <tbody>${grouped_(d.lines, l => `<tr><td><b>${esc(l.name)}</b></td><td class="num">${num(l.open)}</td><td class="num">${num(l.in)}</td><td class="num">${num(l.huy)}</td><td class="num">${num(l.actual)} ${esc(l.unit)}</td><td class="num ${l.used < 0 ? 'diff neg' : ''}"><b>${num(l.used)}</b></td><td class="num">${vnd(l.used_value)}</td></tr>`, c => `<tr class="cat"><td colspan="7">${esc(c)}</td></tr>`)}</tbody>
+      <tfoot><tr><th colspan="8">Tổng giá trị xuất dùng</th><th class="num">${vnd(d.lines.reduce((s, l) => s + l.used_value, 0))}</th></tr></tfoot></table></div></div>`
+      : grouped_(d.lines, l => `<div class="cnt ${done || vals.get(l.product_id) !== null ? 'done' : ''}" data-p="${l.product_id}"><div><div class="nm">${esc(l.name)}</div><div class="sub">${esc(l.code)} · đơn vị ${esc(l.unit)}${l.min ? ` · tồn min ${num(l.min)}` : ''}${mgr && !done ? ` · sổ sách ${num(l.book)}` : ''}</div></div>
+        <input type="number" step="any" min="0" inputmode="decimal" placeholder="Thực tế" value="${l.actual ?? ''}" ${edit ? '' : 'disabled'} aria-label="Số đếm ${esc(l.name)}"><div class="diff" hidden></div></div>`, c => `<h3 class="cat">${esc(c)}</h3>`)) : '<div class="card empty">Kho chưa có hàng nào. Hãy nhập hàng trước.</div>'}`;
+  if (done && mgr) $('#xl', el).onclick = () => xlsx(`kiem-kho-${d.date}.xlsx`, [sheet('Kiem_kho', [['Mặt hàng', 'text'], ['Đơn vị', 'text'], ['Tồn đầu', 'qty'], ['Nhập', 'qty'], ['Hủy', 'qty'], ['Thực tế', 'qty'], ['Xuất dùng', 'qty'], ['Giá nhập', 'money'], ['Giá trị dùng', 'money']], d.lines.map(l => [l.name, l.unit, l.open, l.in, l.huy, l.actual, l.used, l.price, l.used_value]))]);
+  $('#reopen', el)?.addEventListener('click', safe(async () => { if (await confirmBox('Mở lại phiếu kiểm kho vừa chốt?')) { await post('/api/check/reopen'); toast('Đã mở lại phiếu'); kiemKho(el); } }));
+  if (!edit) return;
+  const refresh = () => { $('#prog', el).textContent = `Đã đếm ${counted()}/${d.lines.length} mặt hàng`; };
+  const lines = () => d.lines.map(l => ({ product_id: l.product_id, actual: vals.get(l.product_id) === '' ? null : vals.get(l.product_id) }));
+  $$('.cnt', el).forEach(row => { const pid = Number(row.dataset.p), l = d.lines.find(x => x.product_id === pid), inp = $('input', row), df = $('.diff', row);
+    inp.oninput = () => { const v = inp.value === '' ? null : Number(inp.value); vals.set(pid, v); row.classList.toggle('done', v !== null);
+      const lowMsg = l.min && v !== null && v < l.min ? `<b>Dưới tồn min (${num(l.min)})</b>` : '';
+      if (mgr && v !== null) { const x = Math.round((l.book - v) * 1000) / 1000; df.hidden = false; df.className = 'diff ' + (x < 0 ? 'neg' : ''); df.textContent = x >= 0 ? `Xuất dùng ${num(x)} ${l.unit}` : `Thừa ${num(-x)} ${l.unit} so với sổ sách`; if (lowMsg) df.innerHTML += ' · ' + lowMsg; } else if (lowMsg) { df.hidden = false; df.className = 'diff neg'; df.innerHTML = lowMsg; } else df.hidden = true; refresh(); }; if (inp.value) inp.oninput(); });
+  refresh();
+  $('#save', el).onclick = safe(async () => { await post('/api/check/save', { lines: lines() }); toast('Đã lưu nháp'); });
+  $('#close', el).onclick = safe(async () => { await post('/api/check/save', { lines: lines() }); if (!(await confirmBox('Chốt kiểm kho hôm nay? Sau khi chốt nhân viên không sửa được nữa.'))) return; const r = await post('/api/check/close'); toast('Đã chốt kiểm kho'); if (r.low?.length) { const dl = modal(`<h2>${gi('alert')} Cần nhập hàng</h2><p class="muted">${r.low.length} mặt hàng đang dưới tồn min:</p>${lowTable(r.low)}<div class="row" style="margin-top:14px"><button type="button" data-close>Đã biết</button><a class="primary" href="#/can-nhap" data-close style="text-align:center;padding:12px;border-radius:14px;color:#fff">Xem danh sách cần nhập</a></div>`); dl.querySelector('a').onclick = () => dl.close(); } kiemKho(el); });
+}
+
+// ================= TỒN KHO =================
+async function tonKho(el) {
+  const d = await api('/api/stock'), mgr = me.mgr, grouped = multi();
+  el.innerHTML = `<div class="page-head"><div><h1>Tồn kho</h1><div class="upd">${mgr ? 'Trị giá tính bằng giá nhập (giá bán của Kho Tổng trên bill hoặc nhập tay)' : 'Số lượng tồn theo sổ sách'}</div></div>${mgr ? '<button id="xl">Xuất Excel</button>' : ''}</div>
+    ${mgr ? `<div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Tổng trị giá tồn kho</span></div><div class="big">${vnd(d.total_value)}</div><div class="muted">${d.rows.length} dòng hàng</div></div></div>
+      ${d.by_branch.length > 1 ? `<div class="card"><h2>${gi('store')} Theo chi nhánh</h2><div class="table-wrap"><table><thead><tr><th>Chi nhánh</th><th class="num">Số mặt hàng</th><th class="num">Trị giá tồn</th></tr></thead><tbody>${d.by_branch.map(b => `<tr><td><b>${esc(b.name)}</b></td><td class="num">${b.items}</td><td class="num">${vnd(b.value)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}` : ''}
+    <div class="card"><div class="table-wrap"><table><thead><tr>${grouped ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th>${mgr ? '<th class="num">Giá nhập</th><th class="num">Trị giá</th>' : ''}</tr></thead>
+      <tbody>${grouped_(d.rows, r => `<tr>${grouped ? `<td>${esc(me.branches.find(b => b.id === r.branch_id)?.name || '')}</td>` : ''}<td><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)}</span></td><td class="num">${num(r.qty)} ${esc(r.unit)}${r.low ? ' <span class="badge bad">Cần nhập</span>' : ''}</td><td class="num">${r.min ? num(r.min) : '—'}</td>
+        ${mgr ? `<td class="num">${r.no_price ? '<span class="badge bad">Chưa có giá</span>' : vnd(r.price)} ${canWrite() ? `<button class="sm" data-pr="${r.product_id}" data-v="${r.price}" aria-label="Sửa giá">${ic('pencil')}</button>` : ''}</td><td class="num">${vnd(r.value)}</td>` : ''}</tr>`, c => `<tr class="cat"><td colspan="8">${esc(c)}</td></tr>`) || '<tr><td colspan="5" class="empty">Kho chưa có hàng.</td></tr>'}</tbody></table></div></div>`;
+  $('#xl', el)?.addEventListener('click', () => xlsx(`ton-kho-${today()}.xlsx`, [sheet('Ton_kho', [['Chi nhánh', 'text'], ['Phân loại', 'text'], ['Mã', 'text'], ['Mặt hàng', 'text'], ['Đơn vị', 'text'], ['Tồn', 'qty'], ['Giá nhập', 'money'], ['Trị giá', 'money']],
+    d.rows.map(r => [me.branches.find(b => b.id === r.branch_id)?.name || '', CAT(r.category), r.code, r.name, r.unit, r.qty, r.price, r.value]))]));
+  $$('[data-pr]', el).forEach(b => b.onclick = () => { const dlg = modal(`<h2>Giá nhập hiện tại</h2><form id="f"><p><label>Giá nhập (đồng)</label><input id="p" type="number" min="0" step="1" value="${b.dataset.v}" required></p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+    $('#f', dlg).onsubmit = safe(async e => { e.preventDefault(); await post('/api/stock/price', { product_id: Number(b.dataset.pr), price: $('#p', dlg).value }); dlg.close(); toast('Đã lưu giá'); tonKho(el); }); });
+}
+
+// ================= XUẤT DÙNG =================
+let uRange = '7', uFrom = '', uTo = '';
+async function xuatDung(el) {
+  const t = today(), [from, to] = uRange === 'thang' ? [t.slice(0, 7) + '-01', t] : uRange === 'homqua' ? [addDays(t, -1), addDays(t, -1)] : uRange === 'tuy' ? [uFrom || addDays(t, -6), uTo || t] : [addDays(t, -(Number(uRange) - 1)), t];
+  const d = await api(`/api/report/usage?from=${from}&to=${to}`), grouped = multi(), byProd = new Map();
+  for (const r of d.rows) { const o = byProd.get(r.product_id) || { name: r.name, unit: r.unit, used: 0, value: 0 }; o.used += r.used; o.value += r.value; byProd.set(r.product_id, o); }
+  const days = [...new Set(d.days.map(x => x.date))].map(date => ({ date, value: d.days.filter(x => x.date === date).reduce((s, x) => s + x.value, 0) }));
+  const wasteV = d.waste.reduce((s, w) => s + w.value, 0), max = Math.max(1, ...days.map(x => x.value));
+  el.innerHTML = `<div class="page-head"><div><h1>Báo cáo xuất dùng</h1><div class="upd">Chỉ quản lý và leader xem được · ${dmyFull(d.from)} – ${dmyFull(d.to)}</div></div><button id="xl">Xuất Excel</button></div>
+    <div class="toolbar"><select id="rg">${[['1', 'Hôm nay'], ['homqua', 'Hôm qua'], ['7', '7 ngày qua'], ['30', '30 ngày qua'], ['thang', 'Tháng này'], ['tuy', 'Chọn ngày…']].map(([k, l]) => `<option value="${k}" ${uRange === k ? 'selected' : ''}>${l}</option>`).join('')}</select>${uRange === 'tuy' ? `<input type="date" id="f1" value="${d.from}" max="${t}"><input type="date" id="f2" value="${d.to}" max="${t}">` : ''}<span class="muted">Bấm vào một ngày ở cột "Theo ngày" để xem riêng ngày đó.</span></div>
+    <div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Giá trị xuất dùng</span></div><div class="big">${vnd(d.total)}</div><div class="muted">${days.length} ngày đã chốt kiểm kho</div></div>
+      <div class="tile ${wasteV ? 'warn' : ''}"><div class="kh">${gi('alert')}<span>Hàng hủy đã duyệt</span></div><div class="big">${vnd(wasteV)}</div><div class="muted">${d.waste.reduce((s, w) => s + w.n, 0)} phiếu</div></div></div>
+    <div class="grid2"><div class="card"><h2>${gi('table')} Theo mặt hàng</h2><div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Xuất dùng</th><th class="num">Giá trị</th></tr></thead>
+      <tbody>${[...byProd.values()].sort((a, b) => b.value - a.value).map(p => `<tr><td><b>${esc(p.name)}</b></td><td class="num">${num(p.used)} ${esc(p.unit)}</td><td class="num">${vnd(p.value)}</td></tr>`).join('') || '<tr><td colspan="3" class="empty">Chưa có ngày nào chốt kiểm kho trong kỳ.</td></tr>'}</tbody></table></div></div>
+      <div class="card"><h2>${gi('calendar')} Theo ngày</h2>${days.map(x => `<div style="margin-bottom:10px;cursor:pointer" data-day="${x.date}" title="Xem riêng ngày này"><div class="row" style="justify-content:space-between"><span>${dow(x.date)} ${dmy(x.date)}</span><b>${vnd(x.value)}</b></div><div class="bar"><i style="width:${x.value / max * 100}%"></i></div></div>`).join('') || '<p class="empty">Chưa có dữ liệu.</p>'}</div></div>`;
+  $('#rg', el).onchange = e => { uRange = e.target.value; if (uRange === 'tuy') { uFrom = d.from; uTo = d.to; } xuatDung(el); };
+  $('#f1', el)?.addEventListener('change', e => { uFrom = e.target.value; if (uTo < uFrom) uTo = uFrom; xuatDung(el); }); $('#f2', el)?.addEventListener('change', e => { uTo = e.target.value; if (uFrom > uTo) uFrom = uTo; xuatDung(el); });
+  $$('[data-day]', el).forEach(r => r.onclick = () => { uRange = 'tuy'; uFrom = uTo = r.dataset.day; xuatDung(el); });
+  $('#xl', el).onclick = () => xlsx(`xuat-dung-${d.from}_${d.to}.xlsx`, [sheet('Xuat_dung', [['Chi nhánh', 'text'], ['Mã', 'text'], ['Mặt hàng', 'text'], ['Đơn vị', 'text'], ['Nhập', 'qty'], ['Hủy đã duyệt', 'qty'], ['Xuất dùng', 'qty'], ['Giá trị dùng', 'money']], d.rows.map(r => [r.branch, r.code, r.name, r.unit, r.nhap, r.huy, r.used, r.value])),
+    sheet('Theo_ngay', [['Ngày', 'date'], ['Chi nhánh', 'text'], ['Giá trị xuất dùng', 'money']], d.days.map(x => [x.date, me.branches.find(b => b.id === x.branch_id)?.name || '', x.value]))]);
+}
+
+// ================= HỦY HÀNG =================
+async function huyHang(el) {
+  const list = await api('/api/waste');
+  el.innerHTML = `<div class="page-head"><div><h1>Báo hủy hàng</h1><div class="upd">Nhân viên báo hủy kèm lý do, quản lý và leader duyệt rồi chọn phương án xử lý</div></div>${canWrite() ? `<button class="primary" id="add">${ic('plus')} Báo hủy hàng</button>` : ''}</div>${viewOnly()}
+    ${list.length ? list.map(w => `<div class="card"><div class="row" style="align-items:center"><div><b>${esc(w.product)}</b> · ${num(w.qty)} ${esc(w.unit)} <span class="badge ${WST[w.status][1]}">${WST[w.status][0]}</span>${multi() ? ` <span class="badge">${esc(w.branch)}</span>` : ''}
+      <div class="muted">${dmyFull(w.created_at.slice(0, 10))} ${hm(w.created_at)} · ${esc(w.by)}${me.mgr ? ` · giá trị ${vnd(w.value)}` : ''}</div></div>${w.status === 'cho' && me.mgr && canWrite() ? `<div style="flex:0 0 auto"><button class="primary" data-d="${w.id}">Xử lý</button></div>` : ''}</div>
+      <p style="margin:10px 0 0"><b>Lý do:</b> ${esc(w.reason)}</p>${w.status !== 'cho' ? `<p style="margin:6px 0 0"><b>${w.status === 'duyet' ? 'Phương án: ' + esc(w.solution_label) : 'Từ chối'}</b>${w.response ? ' · ' + esc(w.response) : ''} <span class="muted">(${esc(w.decided_by)}, ${hm(w.decided_at)})</span></p>` : ''}</div>`).join('') : '<div class="card empty">Chưa có phiếu báo hủy nào.</div>'}`;
+  $('#add', el)?.addEventListener('click', async () => { const st = (await api('/api/stock')).rows; if (!st.length) return toast('Kho chưa có hàng', true);
+    const d = modal(`<h2>Báo hủy hàng</h2><form id="f"><p><label>Mặt hàng</label><select id="p">${opts(st)}</select></p><p><label>Số lượng hủy</label><input id="q" type="number" step="any" min="0" inputmode="decimal" required></p>
+      <p><label>Lý do hủy</label><textarea id="r" maxlength="500" required placeholder="Ví dụ: hàng ôi, rơi vỡ, quá hạn…"></textarea></p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Gửi báo hủy</button></div></form>`);
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/waste', { product_id: Number($('#p', d).value), qty: $('#q', d).value, reason: $('#r', d).value }); d.close(); toast('Đã gửi, chờ quản lý duyệt'); huyHang(el); }); });
+  $$('[data-d]', el).forEach(b => b.onclick = () => { const w = list.find(x => x.id === Number(b.dataset.d));
+    const d = modal(`<h2>Xử lý phiếu hủy</h2><p><b>${esc(w.product)}</b> · ${num(w.qty)} ${esc(w.unit)}<br><span class="muted">${esc(w.reason)}</span></p><form id="f"><p><label>Quyết định</label><select id="k"><option value="duyet">Duyệt (trừ tồn kho)</option><option value="tu_choi">Từ chối</option></select></p>
+      <p id="sp"><label>Phương án xử lý</label><select id="s">${Object.entries(SOL).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></p><p><label id="rl">Ghi chú</label><textarea id="r" maxlength="500"></textarea></p>
+      <div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+    $('#k', d).onchange = e => { $('#sp', d).hidden = e.target.value !== 'duyet'; $('#rl', d).textContent = e.target.value === 'duyet' ? 'Ghi chú' : 'Lý do từ chối (bắt buộc)'; };
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post(`/api/waste/${w.id}/decide`, { decision: $('#k', d).value, solution: $('#s', d).value, response: $('#r', d).value }); d.close(); toast('Đã xử lý'); huyHang(el); }); });
+}
+
+// ================= SẢN PHẨM =================
+async function sanPham(el) {
+  const [list, cats] = await Promise.all([api('/api/products'), api('/api/categories')]), edit = canWrite() && me.mgr, hasMin = list.some(p => p.min !== undefined); // tồn min chỉ hiện khi xem một chi nhánh
+  el.innerHTML = `<div class="page-head"><div><h1>Sản phẩm</h1><div class="upd">Hàng đồng bộ từ Kho Tổng (chỉ đọc) và hàng chi nhánh tự thêm</div></div>${edit ? `<div class="row" style="flex:0 0 auto"><button id="addc">${ic('plus')} Thêm phân loại</button><button class="primary" id="add">${ic('plus')} Thêm hàng chi nhánh</button></div>` : ''}</div>${viewOnly()}
+    ${edit && cats.some(c => c.own) ? `<div class="card"><h2>${gi('tag')} Phân loại chi nhánh tự thêm</h2><p style="margin:0">${cats.filter(c => c.own).map(c => `<span class="badge" style="margin:2px">${esc(c.name)} · ${c.own_products} hàng ${c.own_products ? '' : `<button class="sm danger" data-dc="${esc(c.name)}" aria-label="Xóa phân loại ${esc(c.name)}">${ic('x')}</button>`}</span>`).join('')}</p></div>` : ''}
+    <div class="card"><div class="table-wrap"><table><thead><tr><th>Mã</th><th>Tên</th><th>Đơn vị</th>${me.mgr ? '<th class="num">Giá Kho Tổng / mặc định</th>' : ''}${hasMin ? '<th class="num">Tồn min</th>' : ''}<th>Nguồn</th><th></th></tr></thead><tbody>${grouped_(list, p => `<tr><td>${esc(p.code)}</td><td><b>${esc(p.name)}</b>${p.market ? ' <span class="badge warn">Giá chợ</span>' : ''}</td><td>${esc(p.unit)}</td>${me.mgr ? `<td class="num">${vnd(p.price)}</td>` : ''}${hasMin ? `<td class="num">${p.min ? num(p.min) : '—'} ${edit ? `<button class="sm" data-mn="${p.id}" aria-label="Sửa tồn min">${ic('pencil')}</button>` : ''}</td>` : ''}
+      <td><span class="badge ${p.own ? '' : 'ok'}">${p.own ? 'Chi nhánh' : 'Kho Tổng'}</span></td><td class="num">${edit && p.own ? `<button class="sm" data-e="${p.id}">Sửa</button> <button class="sm danger" data-x="${p.id}">Xóa</button>` : ''}</td></tr>`, c => `<tr class="cat"><td colspan="8">${esc(c)}</td></tr>`) || '<tr><td colspan="8" class="empty">Chưa có sản phẩm.</td></tr>'}</tbody></table></div></div>`;
+  const form = p => { const d = modal(`<h2>${p ? 'Sửa' : 'Thêm'} hàng chi nhánh</h2><form id="f"><p><label>Mã hàng</label><input id="c" maxlength="40" value="${esc(p?.code || '')}" required></p><p><label>Tên hàng</label><input id="n" maxlength="120" value="${esc(p?.name || '')}" required></p>
+      <p><label>Đơn vị</label><input id="u" maxlength="20" value="${esc(p?.unit || '')}" placeholder="kg, thùng, chai…" required></p><p><label>Phân loại</label><select id="k"><option value="">Chưa phân loại</option>${cats.map(c => `<option value="${esc(c.name)}" ${p?.category === c.name ? 'selected' : ''}>${esc(c.name)}${c.own ? ' (chi nhánh)' : ''}</option>`).join('')}</select></p><p><label>Giá nhập mặc định (đồng)</label><input id="g" type="number" min="0" step="1" value="${p?.price ?? 0}"></p>
+      <div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/products', { id: p?.id, code: $('#c', d).value, name: $('#n', d).value, unit: $('#u', d).value, category: $('#k', d).value, price: $('#g', d).value }); d.close(); toast('Đã lưu'); sanPham(el); }); };
+  $('#add', el)?.addEventListener('click', () => form(null));
+  $$('[data-mn]', el).forEach(b => b.onclick = () => { const p = list.find(x => x.id === Number(b.dataset.mn)); const d = modal(`<h2>Tồn min: ${esc(p.name)}</h2><form id="f"><p><label>Tồn tối thiểu (${esc(p.unit)})</label><input id="m" type="number" min="0" step="any" inputmode="decimal" value="${p.min || ''}" placeholder="0 hoặc để trống là không cảnh báo"></p><p class="muted">Khi kiểm kho cuối ngày mà tồn thực tế thấp hơn mức này, hệ thống báo cần nhập hàng.</p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/min', { product_id: p.id, min_qty: $('#m', d).value || 0 }); d.close(); toast('Đã lưu tồn min'); sanPham(el); }); });
+  $('#addc', el)?.addEventListener('click', () => { const d = modal(`<h2>Thêm phân loại</h2><form id="f"><p><label>Tên phân loại</label><input id="n" maxlength="40" placeholder="Ví dụ: Đồ khô, Gia vị…" required></p><p class="muted">Phân loại này chỉ dùng cho chi nhánh của bạn, xếp sau các phân loại của Kho Tổng.</p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Thêm</button></div></form>`, 'dlg-sm');
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/categories', { name: $('#n', d).value }); d.close(); toast('Đã thêm phân loại'); sanPham(el); }); });
+  $$('[data-dc]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox(`Xóa phân loại "${b.dataset.dc}"?`)) { await post('/api/categories/delete', { name: b.dataset.dc }); sanPham(el); } }));
+  $$('[data-e]', el).forEach(b => b.onclick = () => form(list.find(p => p.id === Number(b.dataset.e))));
+  $$('[data-x]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa hàng này khỏi danh sách?')) { await post(`/api/products/${b.dataset.x}/delete`); sanPham(el); } }));
+}
+
+// ================= KHUNG TRANG, ĐĂNG NHẬP =================
+const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQuan }, { id: 'nhap-hang', label: 'Nhập hàng', icon: 'inbox', fn: nhapHang }, { id: 'can-nhap', label: 'Cần nhập hàng', short: 'Cần nhập', icon: 'truck', fn: canNhap }, { id: 'kiem-kho', label: 'Kiểm kho', icon: 'clipboard', fn: kiemKho },
+  { id: 'huy-hang', label: 'Hủy hàng', icon: 'alert', fn: huyHang }, { id: 'ton-kho', label: 'Tồn kho', icon: 'box', fn: tonKho }, { id: 'xuat-dung', label: 'Xuất dùng', icon: 'table', fn: xuatDung, mgr: true }, { id: 'san-pham', label: 'Sản phẩm', icon: 'tag', fn: sanPham }];
+
+async function boot() {
+  let data; try { data = await api('/api/auth/me'); } catch { return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint); }
+  Object.assign(me, { user: data.user, chain: data.chain, mgr: data.mgr, demo: data.demo, branches: data.branches });
+  const items = ITEMS.filter(i => !i.mgr || me.mgr), ids = new Set(items.map(i => i.id)), tabs = items.slice(0, 4), noMore = items.length <= 4, roleLabel = me.chain ? 'TỔNG' : ROLE[me.user.role];
+  const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
+  const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
+  const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, "").trim()))}</span><div><b>${esc(me.user.name)}</b>${roleLabel}</div>`;
+  document.body.className = 'has-side';
+  document.body.innerHTML = `<aside class="side">${brand}<nav aria-label="Menu chính">${items.map(link).join('')}</nav><div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
+    <header class="topbar">${brand}<button class="icon-btn" style="margin-left:auto" data-logout aria-label="Đăng xuất">${ic('x')}</button></header><div id="branchBar" class="branch-bar"></div><main id="view" aria-live="polite"></main>
+    <nav class="tabbar" aria-label="Menu nhanh">${tabs.map(link).join('')}${noMore ? '' : `<button type="button" data-more><span class="ic">${gi('menu')}</span><span class="lbl">Thêm</span></button>`}</nav>
+    ${noMore ? '' : `<dialog class="sheet"><div style="display:flex;gap:12px;align-items:center">${meHtml}</div><nav>${items.map(link).join('')}</nav><div class="row"><button data-pw>${ic('key')} Đổi mật khẩu</button><button data-logout class="danger">Đăng xuất</button></div><p style="margin-bottom:0"><button data-close style="width:100%">Đóng</button></p></dialog>`}`;
+  const sh = $('.sheet'), bar = $('#branchBar');
+  if (multi()) { const cur = localStorage.getItem('nv-branch') || 'all';
+    bar.innerHTML = `<label class="bb-label" for="branchSel">${gi('store')} Chi nhánh</label><select id="branchSel" aria-label="Chọn chi nhánh"><option value="all">Cả chuỗi</option>${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === cur ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
+    if (!me.branches.some(b => String(b.id) === cur)) localStorage.setItem('nv-branch', 'all');
+    $('#branchSel').onchange = e => { localStorage.setItem('nv-branch', e.target.value); route(); };
+  } else bar.innerHTML = `<span class="bb-label">${gi('store')} <b>${esc(me.branches[0]?.name || 'Chưa có chi nhánh')}</b></span>`;
+  document.body.onclick = safe(async e => {
+    const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;
+    if (t.hasAttribute('data-more')) return sh.showModal();
+    if (t.hasAttribute('data-close') && t.closest('.sheet')) return sh.close();
+    if (t.hasAttribute('data-logout')) { await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
+    if (t.hasAttribute('data-pw')) { sh?.open && sh.close(); changePassword(); }
+  });
+  sh?.addEventListener('click', e => { if (e.target.closest('a')) sh.close(); });
+  async function route() {
+    let id = location.hash.replace(/^#\/?/, '').split('?')[0];
+    if (!ids.has(id)) { if (id) return (location.hash = '#/tong-quan'); id = 'tong-quan'; }
+    $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
+    const view = $('#view'); view.innerHTML = '<p class="muted">Đang tải…</p>';
+    try { await items.find(i => i.id === id).fn(view); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
+    scrollTo(0, 0);
+  }
+  addEventListener('hashchange', route); route();
+}
+
+function changePassword() {
+  const d = modal(`<h2>Đổi mật khẩu</h2><form id="f"><p><label>Mật khẩu hiện tại</label><input id="a" type="password" autocomplete="current-password" required></p><p><label>Mật khẩu mới (tối thiểu 6 ký tự)</label><input id="b" type="password" autocomplete="new-password" minlength="6" required></p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
+  $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/auth/password', { old_password: $('#a', d).value, new_password: $('#b', d).value }); d.close(); toast('Đã đổi mật khẩu'); });
+}
+function renderAuth(hint) {
+  document.body.className = 'auth';
+  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">KIỂM KHO CN</div><div class="sub">Kẻng BBQ · kiểm xuất nhập tồn tại từng chi nhánh</div>
+    <ul><li>${gi('inbox')} Nhập hàng bằng QR trên bill Kho Tổng</li><li>${gi('clipboard')} Kiểm kho cuối ngày, tự tính xuất dùng</li><li>${gi('alert')} Báo hủy hàng, quản lý duyệt và xử lý</li></ul></section>
+    <section class="auth-pane"><div style="width:min(400px,100%)"><form class="card" id="f" style="padding:30px"><h1>Đăng nhập</h1><p class="muted" style="margin-top:0">Dành cho nhân viên, leader, quản lý chi nhánh và tổng</p>
+    <p><label for="u">Tên đăng nhập</label><input id="u" autocomplete="username" required autofocus></p><p><label for="p">Mật khẩu</label><input id="p" type="password" autocomplete="current-password" required></p>
+    <button class="primary" style="width:100%;padding:14px;margin-top:6px">Đăng nhập</button>${hint ? `<p class="demo-hint">${ic('alert')} ${esc(hint)}</p>` : ''}</form></div></section>`;
+  $('#f').onsubmit = safe(async e => { e.preventDefault(); await post('/api/auth/login', { username: $('#u').value, password: $('#p').value }); location.hash = ''; location.reload(); });
+}
+boot();

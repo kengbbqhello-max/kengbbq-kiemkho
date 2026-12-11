@@ -1,0 +1,24 @@
+{
+  "name": "keng-kiemkho",
+  "version": "9.0.0",
+  "private": true,
+  "description": "KIỂM KHO CN (Kẻng BBQ): nhập hàng, kiểm kho cuối ngày, xuất dùng, tồn kho, báo hủy hàng theo chi nhánh.",
+  "type": "module",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "demo": "node server.js --demo",
+    "test": "node --test test/",
+    "test:cloud": "node --test test/cloud-kk.test.js test/cloud-sso.test.js test/cloud-summary.test.js",
+    "demo:cloud": "node demo-cloud.mjs"
+  },
+  "dependencies": {
+    "postgres": "^4.3.0"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3"
+  }
+}

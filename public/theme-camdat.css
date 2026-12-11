@@ -1,0 +1,40 @@
+/* Giao diện cam đất chủ đạo, phối be và nâu (duyệt 2026-12-10, KIỂM KHO CN v5). Nạp sau admin-theme.css để ghi đè. */
+:root{--bg:#f4e8d6;--fill:#ead8bd;--line:#dcc4a0;--card:#fbf5ea;--text:#3b2416;--muted:#8a6b4e;
+--brand:#c0562a;--brand-weak:#f6dcc3;--flame:#c8683a;--flame-700:#a9501f;
+--grad-btn:linear-gradient(135deg,#d2703c,#b04a1f);--grad:linear-gradient(135deg,#d2703c,#8a3d1b);
+--grad-side:linear-gradient(180deg,#c9692f 0%,#a24a1e 100%);--glass-line:rgba(160,80,30,.3)}
+body{background:radial-gradient(900px 420px at 92% -8%,rgba(200,104,58,.16),transparent 62%),radial-gradient(700px 380px at -6% 105%,rgba(92,58,36,.1),transparent 60%),var(--bg);background-attachment:fixed}
+h1,h2,h3{color:#3b2416}
+/* thanh bên cam đất, chữ be */
+.side{background:var(--grad-side) !important;box-shadow:inset -1px 0 0 rgba(255,255,255,.12)}
+.side,.side *{color:#fbeedb !important}
+.side small,.side .sub{color:#f3d3b0 !important}
+.side nav a:hover{background:rgba(255,255,255,.14)}
+.side nav a.active,.side nav a.on,.side nav a[aria-current]{background:#f7ead6 !important;box-shadow:inset 3px 0 0 #5a3722}
+.side nav a.on,.side nav a.on *,.side nav a.active *{color:#5a2f17 !important}
+.side .btns button{background:rgba(255,255,255,.14) !important;border:1px solid rgba(255,255,255,.25) !important;box-shadow:none !important}
+.side .av{background:#f7ead6 !important}.side .av{color:#8a3d1b !important}
+/* nút chính cam đất, nút phụ be viền nâu */
+button.primary{background:var(--grad-btn) !important;color:#fff !important;border-color:transparent !important}
+button:not(.primary):not(.sm):not(.icon-btn){border-color:rgba(92,58,36,.28)}
+.tabs button.on{color:#8a3d1b}
+/* thẻ số liệu */
+.tile.accent{background:linear-gradient(180deg,#fbf5ea,#f6d9bd);border-color:rgba(192,86,42,.45)}
+.tile.accent .big{color:#a9501f}
+.tile.warn{background:linear-gradient(180deg,#fbf5ea,#f8e3c4);border-color:rgba(200,104,58,.5)}
+.tile .kh{color:#6b4328}
+.card,.tile{border-color:rgba(160,110,60,.22)}
+/* nhãn, bảng, phân loại */
+.badge{background:#f1e0c6;color:#6b4328}
+.badge.ok{background:#e1efd9;color:#2f6b3a}.badge.bad{background:#f8dcd2;color:#a3321b}.badge.warn,.badge.accent{background:#fbe5c8;color:#9a4a16}
+th{color:#7a5a3c}
+tr.cat td{background:#f1dcc0;color:#a9501f}h3.cat{color:#a9501f}
+.bar{background:#ead8bd}.bar i{background:linear-gradient(90deg,#d2703c,#b04a1f)}
+.branch-bar{background:rgba(251,245,234,.85);border-color:var(--line)}
+a{color:#b04a1f}
+.topbar{background:linear-gradient(180deg,#c9692f,#a9501f)}.topbar,.topbar *{color:#fbeedb}
+.tabbar{background:#fbf5ea;border-top-color:var(--line)}.tabbar a.on,.tabbar button.on{color:#b04a1f}
+/* trang đăng nhập */
+.auth-hero{background:linear-gradient(160deg,#c9692f 0%,#8a3d1b 100%)}
+.tabbar a,.tabbar button{color:#7a5a3c !important;opacity:1 !important}.tabbar a *,.tabbar button *{opacity:1 !important}
+.tabbar a.on,.tabbar button.on,.tabbar a.on *{color:#b04a1f !important;font-weight:800}

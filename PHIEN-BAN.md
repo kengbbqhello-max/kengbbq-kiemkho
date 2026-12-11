@@ -1,0 +1,19 @@
+# Lịch sử phiên bản KIỂM KHO CN
+
+| Phiên bản | Ngày | Nội dung |
+| --- | --- | --- |
+| v1 | 2026-12-10 | Trang mới. 4 vai trò (TỔNG chỉ xem, quản lý, leader, nhân viên), tài khoản tạo ở KẺNG BBQ TỔNG. Nhập hàng (tay hoặc quét QR bill có chữ ký, mỗi bill một lần), kiểm kho cuối ngày (nhân viên đếm "mù"), xuất dùng, tồn kho + trị giá theo giá nhập, báo hủy hàng (duyệt + phương án xử lý), sản phẩm đồng bộ từ Kho Tổng. Giá và báo cáo xuất dùng chỉ quản lý/leader/tổng thấy. 7/7 test. Chỉ chạy demo, chưa đưa lên web thật. |
+| v2 | 2026-12-10 | Sản phẩm có phân loại (nhóm hàng), thứ tự, mã vạch, cờ giá chợ. Tồn kho, phiếu kiểm kho, sản phẩm chia nhóm và sắp theo phân loại. Kéo toàn bộ sản phẩm + phân loại từ Kho Tổng (chỉ đọc): demo tự đọc, hoặc chạy `node scripts/sync-from-kho.mjs`. 8/8 test. |
+| v3 | 2026-12-10 | Báo cáo xuất dùng chỉnh theo từng ngày: chọn Hôm nay, Hôm qua, 7/30 ngày, Tháng này hoặc chọn khoảng ngày bất kỳ; bấm vào một ngày để xem riêng ngày đó. |
+| v4 | 2026-12-10 | Quét QR sai chi nhánh báo rõ "SAI CHI NHÁNH: bill xuất cho <chi nhánh X>, không phải <chi nhánh của bạn>". QR không cần tên hàng/đơn vị (Kho Tổng bỏ bớt khi đơn dài). |
+| v4 | 2026-12-10 | Mục Sản phẩm có nút "Thêm phân loại" (chỉ quản lý và leader, chỉ trong chi nhánh mình, xóa được khi trống). Sản phẩm chi nhánh tự thêm phải chọn phân loại có sẵn. Sửa nút đầu trang trên điện thoại. 9/9 test. |
+| v5 | 2026-12-10 | Đổi giao diện sang màu cam đất chủ đạo, phối be và nâu (thanh bên cam đất, nền be, chữ nâu, nút chính cam đất), cả máy tính và điện thoại. |
+| v6 | 2026-12-11 | Tồn min từng sản phẩm (quản lý/leader chỉnh ở mục Sản phẩm, theo chi nhánh). Dưới min thì báo "Cần nhập hàng": gợi ý khi đếm, thông báo ngay sau khi chốt kiểm kho, thẻ ở Tổng quan, cột và nhãn ở Tồn kho. Dashboard tổng (số liệu tiền, tổng chuỗi) chỉ quản lý chuỗi xem; quản lý/leader/nhân viên chi nhánh thấy trạng thái vận hành của chi nhánh mình. 12/12 test. |
+| v7 | 2026-12-11 | Menu riêng "Cần nhập hàng": danh sách hàng dưới tồn min, chia hai nhóm "Nhập từ Kho Tổng" và "Chi nhánh tự mua", theo phân loại, có xuất Excel. 13/13 test. |
+| v8 | 2026-12-11 | Menu Cần nhập hàng: bỏ cột "Cần nhập thêm", thay bằng ô điền số lượng dự kiến mua. Có nút Lưu, lưu được từng phần (không cần điền đủ), sửa hoặc xóa trắng để bỏ dòng; nhập hàng xong thì dự kiến của mặt hàng đó tự xóa; xuất Excel có cột dự kiến mua. 14/14 test. |
+
+Thay đổi đi kèm: KẺNG BBQ TỔNG v4 (thêm trang KIỂM KHO CN, tab tài khoản có vai trò quản lý/leader/nhân viên). Bản sao trước: keng-tong-v3-backup.
+
+| v6 | 2026-12-10 | Thêm cổng đọc `GET /internal/summary` (chỉ đọc, có khóa SYNC_SECRET) cho Dashboard Tổng: chốt kho, hủy chờ duyệt, giá trị hủy/nhập/xuất dùng/tồn. Không đổi giao diện hay dữ liệu. Code ở `summary.js`. Bản sao trước: keng-kiemkho-v1b-backup. |
+| v6 (cập nhật) | 2026-12-11 | `/internal/summary` có thêm bảng "Hàng kiểm tồn hôm nay" (tồn sổ sách, kiểm thực tế, chênh lệch). |
+| v6 (cập nhật) | 2026-12-11 | `/internal/summary` có thêm bảng "Hàng cần nhập" (hàng dưới tồn tối thiểu, kèm số đã dự kiến mua), ô "Hàng cần nhập" và cảnh báo. Chỉ đọc. Đã duyệt trên demo. |

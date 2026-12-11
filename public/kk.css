@@ -1,0 +1,25 @@
+/* KIỂM KHO CN: phần riêng thêm vào bộ giao diện chung của Kẻng */
+.toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
+.toolbar select,.toolbar input{width:auto}
+.notice{padding:12px 14px;border-radius:14px;background:#fff4e8;border:1px solid rgba(224,138,60,.45);margin-bottom:14px;font-size:.9rem}
+.upd{color:var(--muted);font-size:.82rem}
+.num{text-align:right}
+td input.q{width:110px;text-align:right}
+td input.p{width:120px;text-align:right}
+.cnt{display:grid;grid-template-columns:1fr 130px;gap:10px;align-items:center;padding:12px 14px;border-radius:16px;background:var(--card);border:1px solid var(--line);margin-bottom:8px}
+.cnt.done{border-color:rgba(47,122,63,.45)}
+.cnt .nm{font-weight:700}.cnt .sub{color:var(--muted);font-size:.82rem}
+.cnt input{text-align:right;font-size:1.1rem;font-weight:700;padding:12px}
+.cnt .diff{grid-column:1/-1;font-size:.85rem}
+.diff.neg{color:#c0432b}.diff.pos{color:#2f7a3f}
+.rline{display:grid;grid-template-columns:1fr 110px 120px 36px;gap:8px;align-items:center;margin-bottom:8px}
+.rline.nv{grid-template-columns:1fr 110px 36px}
+@media (max-width:700px){.rline,.rline.nv{grid-template-columns:1fr 90px 36px}.rline .p{grid-column:1/-1}}
+.vid{width:100%;max-height:50vh;border-radius:16px;background:#000}
+.bar{height:10px;border-radius:99px;background:var(--fill);overflow:hidden}.bar i{display:block;height:100%;background:var(--flame)}
+.kpi-sub{color:var(--muted);font-size:.85rem}
+textarea{width:100%;min-height:80px}
+h3.cat{margin:18px 0 8px;font-size:.95rem;color:var(--brand);text-transform:uppercase;letter-spacing:.04em}
+tr.cat td{background:var(--fill);font-weight:800;color:var(--brand);text-transform:uppercase;font-size:.8rem;letter-spacing:.04em}
+@media (max-width:700px){.page-head > .row{flex:1 1 100% !important;width:100%}.page-head > .row > *{flex:1 1 0}.page-head > button{width:100%}}
+input.plan{width:92px !important;min-width:0;padding:9px 10px;text-align:right}
