@@ -32,7 +32,7 @@ export const SOLUTIONS = { huy: 'Hủy bỏ', doitra: 'Đổi trả nhà cung c�
 export const signBill = (secret, b) => crypto.createHmac('sha256', secret).update([b.code, b.branch_id, b.date, ...b.items.map(i => `${i.code}:${i.qty}:${i.price}`)].join('|')).digest('hex');
 const sameSecret = (got, want) => { const a = Buffer.from(String(got || '')), b = Buffer.from(String(want || '')); return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b); };
 
-export function createApp({ demo = false, syncSecret = '' } = {}) {
+export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn = fetch } = {}) {
   const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
   const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
   const ID_TABLES = new Set(['kk_users', 'kk_products', 'kk_receipts', 'kk_checks', 'kk_waste']);
@@ -214,9 +214,79 @@ export function createApp({ demo = false, syncSecret = '' } = {}) {
       return { product_id: pid, qty: qty(i.qty, 'số lượng'), price: mgr && i.price !== undefined && i.price !== '' ? money(i.price) : 0 }; }); // nhân viên không nhập giá: dùng giá gần nhất
     return { id: await addReceipt(b, user, { source: 'tay', note: str(body.note, 'ghi chú', 300, false), items }) };
   });
+  // ---------- phiếu giao từ Kho Tổng: nhận không cần quét; lệch thì quản lý/leader xác nhận rồi gửi về Kho ----------
+  async function kho(path, body) {
+    if (!khoUrl || !syncSecret) throw bad('Chưa nối với Kho Tổng (thiếu địa chỉ hoặc SYNC_SECRET)', 503);
+    let r; try { r = await fetchFn(khoUrl.replace(/\/$/, '') + path, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': syncSecret }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) }); }
+    catch { throw bad('Không kết nối được tới Kho Tổng, thử lại sau', 502); }
+    const d = await r.json().catch(() => ({})); if (!r.ok) throw bad('Kho Tổng từ chối: ' + (d.error || r.status), 502);
+    return d;
+  }
+  const received = async (b, code) => !!await q1('select 1 from kk_receipts where branch_id = ? and code = ?', b, code);
+  const diffRows = async b => (await q('select d.id, d.code, d.items, d.note, u.name by_name from kk_bill_diffs d left join kk_users u on u.id = d.created_by where d.branch_id = ? order by d.id', b)).map(r => ({ ...r, items: JSON.parse(r.items) }));
+  const noPrice = (user, items) => isMgr(user) ? items : items.map(({ price, ...i }) => i);
+  const findBill = async (b, code) => { const bill = (await kho('/internal/bills?branch=' + b)).bills.find(x => x.code === code); if (!bill) throw bad('Không còn phiếu giao này ở Kho Tổng', 404); return bill; };
+  const withActual = (lines, list) => { const m = new Map((Array.isArray(list) ? list : []).map(i => [String(i.code), i.actual])); return lines.map(l => ({ ...l, actual: m.has(l.code) ? qty(m.get(l.code), 'số lượng thực nhận', { min: 0 }) : l.actual })); };
+  const differs = l => Math.abs(l.actual - l.ordered) > 1e-9;
+  const stockIn = async (b, user, code, lines, note = '') => {
+    const items = [];
+    for (const l of lines.filter(l => l.actual > 0)) { const p = await productByCode(b, l.code, async () => ({ id: Number((await run("insert into kk_products (branch_id, code, name, unit, price, source) values (null,?,?,?,?,'tong')", l.code, l.name || l.code, l.unit || '', l.price || 0)).lastInsertRowid) })); items.push({ product_id: p.id, qty: l.actual, price: l.price || 0 }); }
+    return await addReceipt(b, user, { source: 'qr', code, note, items });
+  };
+  R('GET', '/api/bills', async ({ user }) => {
+    if (!user.branch_id) return { waiting: [], pending: [], results: [] };
+    const b = await writeBranch(user), pending = (await diffRows(b)).map(r => ({ ...r, items: noPrice(user, r.items) }));
+    let bills; try { bills = (await kho('/internal/bills?branch=' + b)).bills; } catch (e) { return { waiting: [], pending, results: [], error: e.message }; }
+    const waiting = [];
+    for (const x of bills) if (!pending.some(p => p.code === x.code) && !(await received(b, x.code))) waiting.push({ code: x.code, date: x.date, status: x.status, items: noPrice(user, x.items) });
+    return { waiting, pending, results: bills.filter(x => x.diff).map(x => ({ code: x.code, status: x.diff.status, reason: x.diff.reason, items: noPrice(user, x.diff.items || []) })) };
+  });
+  R('POST', '/api/bills/receive', async ({ user, body }) => {
+    const b = await writeBranch(user), code = str(body.code, 'mã phiếu', 60), bill = await findBill(b, code);
+    if (await received(b, code)) throw bad(`Phiếu ${code} đã nhập kho rồi`, 409);
+    if (await q1('select 1 from kk_bill_diffs where branch_id = ? and code = ?', b, code)) throw bad(`Phiếu ${code} đang chờ quản lý xác nhận lệch`, 409);
+    const lines = withActual(bill.items.map(i => ({ code: i.code, name: i.name, unit: i.unit, price: i.price, ordered: i.qty, actual: i.qty })), body.items);
+    if (!lines.some(differs)) { await stockIn(b, user, code, lines); return { received: true }; }
+    await run('insert into kk_bill_diffs (branch_id, code, items, note, created_by, created_at) values (?,?,?,?,?,?)', b, code, JSON.stringify(lines), str(body.note, 'ghi chú', 300, false), user.id, now().toISOString());
+    return { pending: true };
+  });
+  R('POST', '/api/bills/diffs/:id/confirm', async ({ user, params, body }) => {
+    needMgr(user); const b = await writeBranch(user), row = (await diffRows(b)).find(r => r.id === Number(params.id)); if (!row) throw bad('Không tìm thấy phiếu chờ xác nhận', 404);
+    const lines = withActual(row.items, body.items), off = lines.filter(differs);
+    if (await received(b, row.code)) throw bad(`Phiếu ${row.code} đã nhập kho rồi`, 409);
+    // gửi Kho trước: Kho không nhận thì không đổi gì ở đây; gửi lại lần nữa Kho không tạo thêm
+    if (off.length) await kho('/internal/lech', { code: row.code, branch_id: b, items: off.map(l => ({ code: l.code, actual: l.actual })), note: row.note, by: [row.by_name, user.name].filter(Boolean).join(', xác nhận: ') });
+    await stockIn(b, user, row.code, lines, off.length ? 'Thực nhận lệch phiếu, đã gửi Kho Tổng' : '');
+    await run('delete from kk_bill_diffs where id = ?', row.id);
+    return { received: true, sent: off.length };
+  });
+  R('POST', '/api/bills/diffs/:id/cancel', async ({ user, params }) => { needMgr(user); const b = await writeBranch(user); await run('delete from kk_bill_diffs where id = ? and branch_id = ?', int(params.id, 'phiếu', { min: 1 }), b); return { ok: true }; });
+
+  // Kho từ chối báo lệch: chi nhánh đồng ý (bù kho theo phiếu giao) hoặc gửi lại kèm ghi chú.
+  const rejected = async (b, code) => { const x = await findBill(b, code); if (x.diff?.status !== 'tu_choi') throw bad('Phiếu này không có báo lệch bị Kho Tổng từ chối', 409); return x.diff; };
+  R('POST', '/api/bills/agree', async ({ user, body }) => {
+    needMgr(user); const b = await writeBranch(user), code = str(body.code, 'mã phiếu', 60), d = await rejected(b, code);
+    const short = d.items.filter(l => l.ordered > l.actual), over = d.items.filter(l => l.actual > l.ordered);
+    if (short.length && !(await received(b, code + '-BU'))) await stockIn(b, user, code + '-BU', short.map(l => ({ ...l, actual: Math.round((l.ordered - l.actual) * 1000) / 1000 })), 'Bù theo phiếu giao (đồng ý với Kho Tổng)');
+    const rc = over.length && await q1('select id from kk_receipts where branch_id = ? and code = ?', b, code);
+    if (rc) {
+      const edits = [];
+      for (const l of over) { const p = await productByCode(b, l.code, () => null); if (p && await q1('select 1 from kk_receipt_items where receipt_id = ? and product_id = ?', rc.id, p.id)) edits.push({ product_id: p.id, qty: l.ordered }); }
+      if (edits.length) await changeReceipt(user, rc.id, edits, 'Sửa theo phiếu giao (đồng ý với Kho Tổng)');
+    }
+    await kho('/internal/lech-dong-y', { code, branch_id: b });
+    return { ok: true };
+  });
+  R('POST', '/api/bills/resend', async ({ user, body }) => {
+    needMgr(user); const b = await writeBranch(user), code = str(body.code, 'mã phiếu', 60), note = str(body.note, 'ghi chú gửi lại', 300), d = await rejected(b, code);
+    await kho('/internal/lech', { code, branch_id: b, items: d.items.map(l => ({ code: l.code, actual: l.actual })), note, by: user.name });
+    return { ok: true };
+  });
+
   R('POST', '/api/receipts/scan', async ({ user, body }) => {
     const b = await writeBranch(user), bill = await parseBill(body.text, b);
     if (await q1('select 1 from kk_receipts where branch_id = ? and code = ?', b, bill.code)) throw bad(`Bill ${bill.code} đã nhập kho rồi, không nhập lại được`, 409);
+    if (await q1('select 1 from kk_bill_diffs where branch_id = ? and code = ?', b, bill.code)) throw bad(`Bill ${bill.code} đang chờ quản lý xác nhận lệch`, 409);
     const items = await aseq(bill.items, async i => { const p = await productByCode(b, i.code, async () => ({ id: Number((await run("insert into kk_products (branch_id, code, name, unit, price, source) values (null,?,?,?,?,'tong')", i.code, i.name, i.unit, i.price)).lastInsertRowid) })); return { product_id: p.id, qty: i.qty, price: i.price }; });
     return { id: await addReceipt(b, user, { source: 'qr', code: bill.code, items }), code: bill.code, count: items.length };
   });

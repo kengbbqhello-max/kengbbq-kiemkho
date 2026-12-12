@@ -21,3 +21,8 @@ Cả hai cổng cần header `X-Sync-Secret` = `SYNC_SECRET`.
 
 ## Kéo sản phẩm từ Kho Tổng
 `node scripts/sync-from-kho.mjs` đọc database Kho Tổng (chỉ đọc, đường dẫn mặc định ../quan-ly-cua-hang/data/cuahang.db, đổi bằng KHO_DB) rồi đẩy sang KIỂM KHO CN (KK_URL, SYNC_SECRET). Bản demo tự đọc khi khởi động.
+
+## Phiếu giao từ Kho Tổng (demo, chờ duyệt deploy)
+- Nhập hàng hiện "Phiếu giao đang chờ nhận" lấy từ Kho Tổng (`GET /internal/bills`, địa chỉ `KHO_URL`, khóa `SYNC_SECRET`). Nhận đúng số thì nhập kho ngay.
+- Sửa số khác phiếu: chờ quản lý/leader xác nhận (bảng `kk_bill_diffs`, `supabase/03-bao-lech.sql`), xác nhận xong gửi Kho Tổng (`POST /internal/lech`) rồi mới nhập kho số thực nhận.
+- Quét QR: máy không có BarcodeDetector (iPhone) dùng zxing WASM trong `public/vendor`; thêm chụp ảnh phiếu.

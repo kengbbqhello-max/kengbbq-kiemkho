@@ -43,16 +43,38 @@ const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng c
 async function nhapHang(el) {
   const [from, to] = [addDays(today(), -13), today()], draw = async () => {
     const list = await api(`/api/receipts?from=${from}&to=${to}`);
-    el.innerHTML = `<div class="page-head"><div><h1>Nhập hàng</h1><div class="upd">Quét QR trên bill Kho Tổng xuất hoặc nhập tay. Phiếu 14 ngày gần nhất.</div></div>
-      ${canWrite() ? `<div class="row" style="flex:0 0 auto"><button id="qr">${ic('qr')} Quét QR bill</button><button class="primary" id="hand">${ic('plus')} Nhập tay</button></div>` : ''}</div>${viewOnly()}
+    el.innerHTML = `<div class="page-head"><div><h1>Nhập hàng</h1><div class="upd">Nhận phiếu giao từ Kho Tổng, quét QR hoặc nhập tay. Phiếu 14 ngày gần nhất.</div></div>
+      ${canWrite() ? `<div class="row" style="flex:0 0 auto"><button id="qr">${ic('qr')} Quét QR bill</button><button class="primary" id="hand">${ic('plus')} Nhập tay</button></div>` : ''}</div>${viewOnly()}<div id="bills"></div>
       ${list.length ? list.map(r => `<div class="card"><div class="row" style="align-items:center"><div><b>${dow(r.date)} ${dmyFull(r.date)} · ${hm(r.created_at)}</b> <span class="badge ${r.source === 'qr' ? 'ok' : ''}">${r.source === 'qr' ? 'Bill ' + esc(r.code) : 'Nhập tay'}</span>${multi() ? ` <span class="badge">${esc(r.branch)}</span>` : ''}<div class="muted">Người nhập: ${esc(r.by)}${r.note ? ' · ' + esc(r.note) : ''}</div></div>
         ${me.mgr ? `<div style="text-align:right"><b>${vnd(r.items.reduce((s, i) => s + i.value, 0))}</b>${canFix() ? ` <button class="sm" data-re="${r.id}">Sửa</button> <button class="sm danger" data-rx="${r.id}">Xóa</button>` : ''}</div>` : ''}</div>
         <div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Số lượng</th>${me.mgr ? '<th class="num">Giá nhập</th><th class="num">Thành tiền</th>' : ''}</tr></thead><tbody>${r.items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.qty)} ${esc(i.unit)}</td>${me.mgr ? `<td class="num">${vnd(i.price)}</td><td class="num">${vnd(i.value)}</td>` : ''}</tr>`).join('')}</tbody></table></div></div>`).join('') : '<div class="card empty">Chưa có phiếu nhập nào.</div>'}`;
     $$('[data-re]', el).forEach(b => b.onclick = () => receiptForm(list.find(r => r.id === Number(b.dataset.re)), draw));
     $$('[data-rx]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa phiếu nhập này? Tồn kho và xuất dùng sẽ tính lại.')) { await post(`/api/receipts/${b.dataset.rx}/delete`); toast('Đã xóa phiếu'); draw(); } }));
     $('#hand', el)?.addEventListener('click', () => handForm(draw)); $('#qr', el)?.addEventListener('click', () => scanBox(draw));
+    if (canWrite()) billsBox($('#bills', el), draw).catch(e => toast(e.message, true));
   };
   await draw();
+}
+// Phiếu giao từ Kho Tổng đang chờ nhận / chờ quản lý xác nhận lệch
+const KHO_STATUS = { cho_duyet: 'chờ Kho Tổng duyệt', da_duyet: 'Kho Tổng đã duyệt, bill đã tính lại', tu_choi: 'Kho Tổng từ chối', cn_dong_y: 'chi nhánh đã đồng ý theo phiếu giao' };
+async function billsBox(box, done) {
+  const data = await api('/api/bills');
+  const rows = items => `<div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Phiếu giao</th><th class="num">Thực nhận</th></tr></thead><tbody>${items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.ordered ?? i.qty)} ${esc(i.unit)}</td><td class="num">${i.actual === undefined ? '' : i.actual !== i.ordered ? `<b>${num(i.actual)}</b>` : num(i.actual)}</td></tr>`).join('')}</tbody></table></div>`;
+  box.innerHTML = (data.error ? `<div class="notice">Chưa lấy được phiếu giao: ${esc(data.error)}</div>` : '')
+    + data.waiting.map(b => `<div class="card"><div class="row" style="align-items:center"><div><b>Phiếu giao ${esc(b.code)}</b> <span class="badge">chờ nhận</span><div class="muted">${dmyFull(b.date)} · ${b.items.length} mặt hàng</div></div><div style="flex:0 0 auto"><button class="primary" data-in="${esc(b.code)}">Nhận hàng</button></div></div></div>`).join('')
+    + data.pending.map(p => `<div class="card"><b>Phiếu ${esc(p.code)}</b> <span class="badge bad">lệch, chờ quản lý/leader xác nhận</span><div class="muted">${esc(p.by_name || '')}${p.note ? ' · ' + esc(p.note) : ''}</div>${rows(p.items)}${me.mgr ? `<div class="row"><button data-no="${p.id}">Trả lại để đếm lại</button><button class="primary" data-ok="${p.id}">Xác nhận lệch</button></div>` : ''}</div>`).join('')
+    + (data.results.length ? `<div class="card"><h2>Báo lệch đã gửi Kho Tổng</h2>${data.results.map(r => `<div style="margin-bottom:10px"><b>${esc(r.code)}</b>: ${KHO_STATUS[r.status] || esc(r.status)}${r.reason ? ' (' + esc(r.reason) + ')' : ''}${r.status === 'tu_choi' ? rows(r.items) + (me.mgr ? `<div class="row"><button data-agree="${esc(r.code)}">Đồng ý với Kho</button><button class="primary" data-again="${esc(r.code)}">Gửi lại</button></div>` : '') : ''}</div>`).join('')}</div>` : '');
+  const form = (title, note, items, submit) => {
+    const d = modal(`<h2>${title}</h2><p class="muted">Đếm hàng thực tế. Số nào khác phiếu giao thì sửa lại.</p><form id="f">${items.map(i => `<div class="row" data-c="${esc(i.code)}" style="align-items:center;margin-bottom:8px"><div><b>${esc(i.name)}</b><div class="muted">Phiếu giao: ${num(i.ordered ?? i.qty)} ${esc(i.unit)}</div></div><input type="number" step="any" min="0" inputmode="decimal" value="${i.actual ?? i.qty}" required></div>`).join('')}
+      <p><label>Ghi chú (nếu lệch)</label><input id="n" maxlength="300" value="${esc(note)}"></p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Đồng ý</button></div></form>`);
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); const r = await submit($$('[data-c]', d).map(x => ({ code: x.dataset.c, actual: $('input', x).value })), $('#n', d).value); d.close(); toast(r.pending ? 'Đã ghi số lệch, chờ quản lý/leader xác nhận' : r.sent ? 'Đã nhập kho và gửi Kho Tổng duyệt phần lệch' : 'Đã nhập kho'); done(); });
+  };
+  $$('[data-in]', box).forEach(x => x.onclick = () => { const b = data.waiting.find(y => y.code === x.dataset.in); form('Nhận phiếu ' + esc(b.code), '', b.items, (items, note) => post('/api/bills/receive', { code: b.code, items, note })); });
+  $$('[data-ok]', box).forEach(x => x.onclick = () => { const p = data.pending.find(y => y.id === Number(x.dataset.ok)); form('Xác nhận lệch phiếu ' + esc(p.code), p.note, p.items, items => post(`/api/bills/diffs/${p.id}/confirm`, { items })); });
+  $$('[data-agree]', box).forEach(x => x.onclick = safe(async () => { if (await confirmBox('Đồng ý theo phiếu giao? Tồn kho chi nhánh sẽ được chỉnh đúng theo số trên phiếu.')) { await post('/api/bills/agree', { code: x.dataset.agree }); toast('Đã chỉnh kho theo phiếu giao'); done(); } }));
+  $$('[data-again]', box).forEach(x => x.onclick = () => { const d = modal(`<h2>Gửi lại báo lệch ${esc(x.dataset.again)}</h2><form id="f"><p><label>Giải thích cho Kho Tổng</label><input id="n" maxlength="300" required></p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Gửi lại</button></div></form>`);
+    $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/bills/resend', { code: x.dataset.again, note: $('#n', d).value }); d.close(); toast('Đã gửi lại cho Kho Tổng'); done(); }); });
+  $$('[data-no]', box).forEach(x => x.onclick = safe(async () => { if (await confirmBox('Trả phiếu này về danh sách chờ nhận để đếm lại?')) { await post(`/api/bills/diffs/${x.dataset.no}/cancel`); done(); } }));
 }
 function receiptForm(r, done) {
   const d = modal(`<h2>Sửa phiếu nhập ${dmyFull(r.date)}</h2><form id="f">${r.items.map(i => `<div data-p="${i.product_id}" style="margin-bottom:10px"><b>${esc(i.name)}</b><div class="row"><div><label>Số lượng (${esc(i.unit)})</label><input class="q" type="number" step="any" min="0" value="${i.qty}" required></div><div><label>Giá nhập</label><input class="p" type="number" step="1" min="0" value="${i.price}" required></div></div></div>`).join('')}
@@ -74,6 +96,7 @@ async function handForm(done) {
 }
 function scanBox(done) {
   const d = modal(`<h2>Quét QR bill nhập hàng</h2><video class="vid" id="v" playsinline muted hidden></video><p class="muted" id="msg">Đang mở camera…</p>
+    <p><label>Hoặc chụp ảnh mã QR trên phiếu</label><input type="file" id="ph" accept="image/*" capture="environment"></p>
     <p><label>Hoặc dán nội dung mã QR của bill</label><textarea id="t" placeholder='{"code":"XK-…"}'></textarea></p>
     ${me.demo ? '<p><button type="button" id="demo">Lấy bill mẫu (chỉ bản demo)</button></p>' : ''}
     <div class="row"><button type="button" data-close>Đóng</button><button class="primary" id="ok">Nhập từ nội dung dán</button></div>`);
@@ -83,13 +106,25 @@ function scanBox(done) {
   const send = safe(async text => { if (busy) return; busy = true; try { const r = await post('/api/receipts/scan', { text }); stop(); d.close(); toast(`Đã nhập bill ${r.code} (${r.count} mặt hàng)`); done(); } catch (e) { toast(e.message, true); setTimeout(() => (busy = false), 2500); } });
   $('#ok', d).onclick = () => send($('#t', d).value);
   $('#demo', d)?.addEventListener('click', safe(async () => { $('#t', d).value = (await api('/api/demo/bill')).text; }));
+  const msg = $('#msg', d);
+  $('#ph', d).onchange = safe(async e => { const f = e.target.files[0]; if (!f) return; msg.textContent = 'Đang đọc ảnh…'; const text = await (await qrReader())(await createImageBitmap(f)); e.target.value = ''; if (!text) { msg.textContent = 'Không đọc được mã QR trong ảnh. Chụp gần, đủ sáng, thấy trọn mã.'; return; } msg.textContent = 'Đã đọc được mã.'; await send(text); });
   (async () => {
-    const msg = $('#msg', d);
-    if (!('BarcodeDetector' in window) || !navigator.mediaDevices?.getUserMedia) return (msg.textContent = 'Trình duyệt này chưa hỗ trợ quét QR bằng camera. Hãy dùng Chrome trên điện thoại Android hoặc máy tính, hoặc dán nội dung mã vào ô bên dưới.');
-    try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } }); const v = $('#v', d); v.srcObject = stream; v.hidden = false; await v.play(); msg.textContent = 'Đưa mã QR trên bill vào khung hình.';
-      const det = new BarcodeDetector({ formats: ['qr_code'] }); timer = setInterval(async () => { try { const c = await det.detect(v); if (c[0]) send(c[0].rawValue); } catch {} }, 400);
-    } catch { msg.textContent = 'Không mở được camera (chưa cho phép hoặc không có camera). Hãy dán nội dung mã vào ô bên dưới.'; }
+    if (!navigator.mediaDevices?.getUserMedia) return (msg.textContent = 'Máy này không mở được camera. Hãy chụp ảnh mã QR hoặc dán nội dung mã.');
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 } } }); const v = $('#v', d); v.srcObject = stream; v.hidden = false; await v.play(); msg.textContent = 'Đưa mã QR trên bill vào khung hình.';
+      const read = await qrReader(); let reading = false; timer = setInterval(async () => { if (reading || busy) return; reading = true; try { const text = await read(v); if (text) send(text); } catch {} reading = false; }, 400);
+    } catch { msg.textContent = 'Không mở được camera (chưa cho phép hoặc không có camera). Hãy chụp ảnh mã QR hoặc dán nội dung mã.'; }
   })();
+}
+// Trả hàm đọc QR từ video/ảnh: dùng BarcodeDetector của máy, không có thì zxing WASM (vendor/).
+let qrFn;
+async function qrReader() {
+  if (qrFn) return qrFn;
+  if ('BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats()).includes('qr_code')) { const det = new BarcodeDetector({ formats: ['qr_code'] }); return (qrFn = async src => (await det.detect(src))[0]?.rawValue); }
+  await new Promise((ok, fail) => { const s = document.createElement('script'); s.src = '/vendor/zxing-wasm-reader.js'; s.onload = ok; s.onerror = () => fail(new Error('Không tải được bộ quét mã')); document.head.append(s); });
+  await window.ZXingWASM.prepareZXingModule({ overrides: { locateFile: (p, prefix) => (p.endsWith('.wasm') ? '/vendor/zxing_reader.wasm' : prefix + p) }, fireImmediately: true });
+  const c = document.createElement('canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
+  return (qrFn = async src => { const w = src.videoWidth || src.width, h = src.videoHeight || src.height; if (!w || !h) return; const k = Math.min(1, 1600 / Math.max(w, h)); c.width = Math.round(w * k); c.height = Math.round(h * k); ctx.drawImage(src, 0, 0, c.width, c.height);
+    return (await window.ZXingWASM.readBarcodes(ctx.getImageData(0, 0, c.width, c.height), { formats: ['QRCode'], tryHarder: true }))[0]?.text; });
 }
 
 // ================= CẦN NHẬP HÀNG =================
