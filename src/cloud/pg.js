@@ -23,7 +23,7 @@ function wrap(exec, transaction) {
 // ssl mặc định bật (trừ máy cục bộ). Qua Hyperdrive thì tắt: Hyperdrive tự lo mã hóa tới Supabase.
 export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url) } = {}) {
   const sql = postgres(url, {
-    ssl: ssl ? 'require' : false, max: 1, prepare: false, fetch_types: false, idle_timeout: 5, connect_timeout: 10,
+    ssl: ssl ? 'require' : false, max: 5, prepare: false, fetch_types: false, idle_timeout: 5, connect_timeout: 10,
     types: { // bigint (đếm, tiền) và numeric (SUM) trả về số thường như SQLite cũ
       bigint: { to: 20, from: [20], parse: Number, serialize: String },
       numeric: { to: 1700, from: [1700], parse: Number, serialize: String },
@@ -31,6 +31,17 @@ export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url) } 
   });
   const exec = s => async (text, params) => { const r = await s.unsafe(text, params); return { rows: r, count: r.count }; };
   return { db: wrap(exec(sql), fn => sql.begin(tx => fn(exec(tx)))), close: () => sql.end({ timeout: 2 }) };
+}
+
+// Chỉ dùng cho yêu cầu GET: cùng một câu đọc trong một yêu cầu thì chỉ hỏi database một lần (vd tra tên chi nhánh cho từng dòng). Có ghi thì bỏ hết số đã nhớ.
+export function readCache(db) {
+  const seen = new Map();
+  const memo = kind => (text, ...p) => {
+    const k = kind + text + JSON.stringify(p); if (!seen.has(k)) seen.set(k, db[kind](text, ...p));
+    return seen.get(k).then(r => Array.isArray(r) ? r.map(x => ({ ...x })) : r && { ...r }); // trả bản sao để nơi nhận sửa không ảnh hưởng nhau
+  };
+  const write = kind => (...a) => { seen.clear(); return db[kind](...a); };
+  return { all: memo('all'), get: memo('get'), run: write('run'), insert: write('insert'), tx: write('tx') };
 }
 
 // PGlite = Postgres thật chạy trong bộ nhớ, dùng cho kiểm thử.
