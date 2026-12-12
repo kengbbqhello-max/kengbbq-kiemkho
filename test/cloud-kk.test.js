@@ -176,11 +176,13 @@ test('tồn min: chỉ quản lý/leader đặt, sau chốt kiểm kho báo hàn
     assert.equal((await ld('POST', '/api/min', { product_id: p2.product_id, min_qty: 1 })).status, 200);
     assert.equal((await ld('GET', '/api/products')).data.find(p => p.id === p1.product_id).min, 100);
     assert.notEqual((await q2('GET', '/api/products')).data.find(p => p.id === p1.product_id).min, 100); // chi nhánh khác không bị ảnh hưởng
-    assert.equal((await nv('GET', '/api/low')).data.length, 1); // nhân viên thấy hàng cần nhập, không thấy giá
-    assert.equal((await nv('GET', '/api/stock')).data.rows.find(r => r.product_id === p1.product_id).low, true);
+    assert.equal((await nv('GET', '/api/low')).status, 403); // cần nhập hàng là việc của quản lý, leader
+    assert.equal((await ld('GET', '/api/low')).data.length, 1);
+    assert.equal((await ld('GET', '/api/stock')).data.rows.find(r => r.product_id === p1.product_id).low, true);
     await nv('POST', '/api/check/save', { lines: ck.lines.map(l => ({ product_id: l.product_id, actual: 3 })) });
     const done = await nv('POST', '/api/check/close'); assert.equal(done.status, 200);
-    assert.deepEqual(done.data.low.map(l => [l.product_id, l.qty, l.min]), [[p1.product_id, 3, 100]]); // hàng 2 tồn 3 >= min 1 nên không báo
+    assert.deepEqual(done.data.low, []); // nhân viên chốt thì không kèm danh sách cần nhập
+    assert.deepEqual((await ld('GET', '/api/low')).data.map(l => [l.product_id, l.qty, l.min]), [[p1.product_id, 3, 100]]); // hàng 2 tồn 3 >= min 1 nên không báo
     assert.equal((await ld('GET', '/api/overview')).data.branches[0].low_count, 1);
     await nv('POST', '/api/receipts', { items: [{ product_id: p1.product_id, qty: 100 }] });
     assert.equal((await ld('GET', '/api/low')).data.length, 0);
@@ -195,16 +197,18 @@ test('dashboard tổng (số liệu tiền, tổng chuỗi) chỉ quản lý chu
   const s = await boot(); try {
     const tong = await s.as('admin'), ql = await s.as('ql1'), ld = await s.as('lead1'), nv = await s.as('nv1');
     const t = (await tong('GET', '/api/overview')).data.branches; assert.equal(t.length, 2); assert.ok(t.every(b => b.stock_value > 0 && b.used_7d > 0));
-    for (const c of [ql, ld, nv]) { const b = (await c('GET', '/api/overview')).data.branches; assert.equal(b.length, 1); assert.equal(b[0].stock_value, undefined); assert.equal(b[0].used_7d, undefined); assert.equal(typeof b[0].low_count, 'number'); }
+    assert.equal((await nv('GET', '/api/overview')).status, 403);
+    for (const c of [ql, ld]) { const b = (await c('GET', '/api/overview')).data.branches; assert.equal(b.length, 1); assert.equal(b[0].stock_value, undefined); assert.equal(b[0].used_7d, undefined); assert.equal(typeof b[0].low_count, 'number'); }
   } finally { s.close(); }
 });
 
-test('dự kiến mua: lưu từng phần, sửa, xóa trắng, nhân viên lưu được, tổng không, nhập hàng thì hết dự kiến', async () => {
+test('dự kiến mua: lưu từng phần, sửa, xóa trắng, nhân viên không, tổng không, nhập hàng thì hết dự kiến', async () => {
   const s = await boot(); try {
     const nv = await s.as('nv1'), ld = await s.as('lead1'), tong = await s.as('admin');
     const low = (await ld('GET', '/api/low')).data; assert.ok(low.length >= 2); const [a, b] = low;
     assert.equal(a.need, undefined); assert.equal(a.plan, null);
-    assert.equal((await nv('POST', '/api/plan', { items: [{ product_id: a.product_id, qty: 12.5 }] })).status, 200); // chỉ điền một dòng vẫn lưu được
+    assert.equal((await nv('POST', '/api/plan', { items: [{ product_id: a.product_id, qty: 12.5 }] })).status, 403);
+    assert.equal((await ld('POST', '/api/plan', { items: [{ product_id: a.product_id, qty: 12.5 }] })).status, 200); // chỉ điền một dòng vẫn lưu được
     assert.equal((await ld('GET', '/api/low')).data.find(x => x.product_id === a.product_id).plan, 12.5);
     assert.equal((await ld('GET', '/api/low')).data.find(x => x.product_id === b.product_id).plan, null);
     assert.equal((await ld('POST', '/api/plan', { items: [{ product_id: a.product_id, qty: 20 }, { product_id: b.product_id, qty: 3 }] })).status, 200);
@@ -215,5 +219,71 @@ test('dự kiến mua: lưu từng phần, sửa, xóa trắng, nhân viên lưu
     assert.equal((await tong('POST', '/api/plan', { items: [{ product_id: a.product_id, qty: 1 }] })).status, 403);
     await nv('POST', '/api/receipts', { items: [{ product_id: a.product_id, qty: 1 }] }); // đã nhập hàng thì dự kiến cũ được xóa
     assert.equal(((await ld('GET', '/api/low')).data.find(x => x.product_id === a.product_id) || { plan: null }).plan, null);
+  } finally { s.close(); }
+});
+
+test('tồn đầu kỳ: chỉ quản lý/leader, lưu từng phần, giá trống lấy giá Kho Tổng, sửa được sau khi chốt', async () => {
+  const s = await boot(); try {
+    const ld = await s.as('lead1'), nv = await s.as('nv1'), tong = await s.as('admin');
+    assert.equal((await nv('GET', '/api/opening')).status, 403);
+    assert.equal((await ld('GET', '/api/opening')).data.closed, true); // dữ liệu mẫu đã chốt 5 ngày
+    assert.equal((await tong('POST', '/api/opening', { items: [{ product_id: 1, qty: 5 }] })).status, 403);
+    await s.raw('/internal/sync', { branches: [{ id: 3, name: 'Q7' }], account: { username: 'ql3', name: 'QL Q7', role: 'quanly', branch_id: 3, password: 'demo1234' } });
+    const q3 = await s.as('ql3'), rows = async () => (await q3('GET', '/api/opening')).data.rows, stock = async () => (await q3('GET', '/api/stock')).data.rows;
+    const [a, b] = await rows(); assert.equal((await q3('GET', '/api/opening')).data.closed, false);
+    assert.deepEqual((await q3('POST', '/api/opening', { items: [{ product_id: a.product_id, qty: 12.5, price: '' }, { product_id: b.product_id, qty: 0, price: 1000 }] })).data, { ok: true, saved: 2, cleared: 0 });
+    let st = await stock(); const x = st.find(r => r.product_id === a.product_id); assert.equal(x.qty, 12.5); assert.equal(x.price, a.default_price); assert.equal(st.find(r => r.product_id === b.product_id).price, 1000);
+    assert.equal((await rows()).find(r => r.product_id === a.product_id).by_name, 'QL Q7');
+    assert.equal((await q3('POST', '/api/opening', { items: [{ product_id: a.product_id, qty: '', price: 5 }] })).status, 400);
+    assert.equal((await q3('POST', '/api/opening', { items: [{ product_id: a.product_id, qty: -1 }] })).status, 400);
+    await q3('POST', '/api/opening', { items: [{ product_id: b.product_id, qty: '', price: '' }] }); assert.equal((await stock()).length, 1);
+    await q3('POST', '/api/check/save', { lines: [{ product_id: a.product_id, actual: 10 }] }); assert.equal((await q3('POST', '/api/check/close')).status, 200);
+    const used = (await q3('GET', `/api/report/usage?from=${today}&to=${today}`)).data.rows[0].used; assert.equal(used, 2.5); // xuất dùng tính từ tồn đầu kỳ
+    assert.equal((await q3('POST', '/api/opening', { items: [{ product_id: a.product_id, qty: '' }] })).status, 409);
+    assert.equal((await q3('POST', '/api/opening', { items: [{ product_id: a.product_id, qty: 15 }] })).status, 200);
+    assert.equal((await q3('GET', `/api/report/usage?from=${today}&to=${today}`)).data.rows[0].used, 5); assert.equal((await stock())[0].qty, 10);
+  } finally { s.close(); }
+});
+
+test('quản lý và leader sửa phiếu nhập, số đếm đã chốt, phiếu hủy, giá riêng: số tự tính lại và có lịch sử', async () => {
+  const s = await boot(); try {
+    await s.raw('/internal/sync', { branches: [{ id: 1, name: 'Q1' }, { id: 3, name: 'Q7' }], account: { username: 'ql3', name: 'QL Q7', role: 'leader', branch_id: 3, password: 'demo1234' } });
+    const m = await s.as('ql3'), nv = await s.as('nv1'), tong = await s.as('admin'), ql1 = await s.as('ql1');
+    const stock = async () => (await m('GET', '/api/stock')).data.rows[0], usage = async () => (await m('GET', `/api/report/usage?from=${today}&to=${today}`)).data.rows[0];
+    const receipts = async () => (await m('GET', `/api/receipts?from=${today}&to=${today}`)).data;
+    await m('POST', '/api/receipts', { items: [{ product_id: 1, qty: 10, price: 1000 }] });
+    const id = (await receipts())[0].id;
+    for (const c of [nv, tong, ql1]) assert.ok([403, 404].includes((await c('POST', `/api/receipts/${id}/delete`)).status));
+    assert.equal((await m('POST', `/api/receipts/${id}/edit`, { items: [{ product_id: 1, qty: 8, price: 1200 }] })).status, 200);
+    assert.equal((await stock()).qty, 8); assert.equal((await stock()).price, 1200);
+    await m('POST', '/api/check/save', { lines: [{ product_id: 1, actual: 5 }] }); await m('POST', '/api/check/close');
+    assert.equal((await usage()).used, 3);
+    await m('POST', `/api/receipts/${id}/edit`, { items: [{ product_id: 1, qty: 9, price: 2000 }] }); // đã chốt: xuất dùng tính lại cả số lượng lẫn giá
+    assert.equal((await usage()).used, 4); assert.equal((await usage()).value, 8000); assert.equal((await stock()).qty, 5);
+    assert.equal((await m('POST', '/api/check/edit', { date: today, product_id: 1, actual: 7 })).status, 200);
+    assert.equal((await usage()).used, 2); assert.equal((await stock()).qty, 7);
+    await m('POST', '/api/waste', { product_id: 1, qty: 2, reason: 'hỏng' });
+    const w = (await m('GET', '/api/waste')).data[0].id; await m('POST', `/api/waste/${w}/decide`, { decision: 'duyet', solution: 'huy' });
+    assert.equal((await stock()).qty, 5);
+    await m('POST', `/api/waste/${w}/edit`, { qty: 3, reason: 'hỏng nhiều' }); assert.equal((await stock()).qty, 4);
+    assert.equal((await m('POST', `/api/waste/${w}/edit`, { qty: 100, reason: 'x' })).status, 409); assert.equal((await stock()).qty, 4);
+    await m('POST', `/api/waste/${w}/delete`); assert.equal((await stock()).qty, 7);
+    await m('POST', `/api/receipts/${id}/delete`); assert.equal((await receipts()).length, 0); assert.equal((await usage()).used, -7);
+    assert.equal((await m('POST', '/api/products/price', { product_id: 2, price: 555 })).status, 200);
+    const p2 = async () => (await m('GET', '/api/products')).data.find(p => p.id === 2);
+    assert.equal((await p2()).price, 555); assert.equal((await ql1('GET', '/api/products')).data.find(p => p.id === 2).branch_price, undefined);
+    await m('POST', '/api/products/price', { product_id: 2, price: '' }); assert.equal((await p2()).branch_price, undefined);
+    assert.ok((await m('GET', '/api/audit')).data.length >= 7); assert.equal((await nv('GET', '/api/audit')).status, 403);
+  } finally { s.close(); }
+});
+
+test('nhân viên chỉ dùng Nhập hàng, Kiểm kho, Hủy hàng', async () => {
+  const s = await boot(); try {
+    const nv = await s.as('nv1'), ld = await s.as('lead1');
+    for (const p of ['/api/overview', '/api/low', `/api/report/usage?from=${today}&to=${today}`, '/api/opening', '/api/audit']) assert.equal((await nv('GET', p)).status, 403, p);
+    assert.equal((await nv('POST', '/api/plan', { items: [] })).status, 403);
+    const row = (await nv('GET', '/api/stock')).data.rows[0]; assert.ok(row.name); assert.equal(row.qty, undefined); assert.equal(row.min, undefined);
+    assert.equal((await nv('GET', '/api/products')).status, 200); assert.equal((await nv('GET', '/api/waste')).status, 200); assert.equal((await nv('GET', '/api/check')).status, 200);
+    assert.equal(typeof (await ld('GET', '/api/stock')).data.rows[0].qty, 'number');
   } finally { s.close(); }
 });

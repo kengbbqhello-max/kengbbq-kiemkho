@@ -5,12 +5,13 @@ const SAMPLE = { categories: [{ name: 'Bò', sort_order: 0 }, { name: 'Heo', sor
   ['RAU01', 'Rau xà lách', 'kg', 28000, 'Rau củ quả'], ['BIA01', 'Bia Tiger lon', 'thùng', 395000, 'Đồ uống'], ['NUOC01', 'Nước suối', 'thùng', 82000, 'Đồ uống'], ['THAN01', 'Than hoa', 'bao', 140000, '']]
   .map(([code, name, unit, price, category], i) => ({ code, name, unit, price, active: true, category, sort_order: i, barcode: '', market_price: false })) };
 
-export function seedDemo({ run, hashPw, addDays, today, kho }) {
+export function seedDemo({ run, hashPw, addDays, today, kho, newBranch }) {
   const src = kho?.products?.some(p => p.active) ? kho : SAMPLE, products = src.products.filter(p => p.active);
   run("insert into branches (id, name, address) values (1, 'Kẻng BBQ Quận 1', '12 Lê Lợi, Quận 1'), (2, 'Kẻng BBQ Quận 3', '88 Võ Văn Tần, Quận 3')");
   const pw = hashPw('demo1234');
   for (const [u, n, r, b] of [['admin', 'Quản lý chuỗi (TỔNG)', 'quanly', null], ['ql1', 'Phạm Quản Lý Q1', 'quanly', 1], ['lead1', 'Lê Leader Q1', 'leader', 1], ['nv1', 'Nguyễn Nhân Viên Q1', 'nhanvien', 1], ['ql2', 'Hoàng Quản Lý Q3', 'quanly', 2], ['nv2', 'Trần Nhân Viên Q3', 'nhanvien', 2]])
     if (u !== 'admin') run('insert into users (username, name, role, pass, branch_id) values (?,?,?,?,?)', u, n, r, pw, b); else run('update users set name = ? where username = ?', n, u);
+  if (newBranch) { run("insert into branches (id, name, address) values (3, 'Kẻng BBQ Quận 7', 'Chi nhánh mới mở')"); run("insert into users (username, name, role, pass, branch_id) values ('ql3', 'Đỗ Quản Lý Q7', 'quanly', ?, 3)", pw); } // chưa kiểm kho lần nào: thử nhập tồn đầu kỳ
   src.categories.forEach(c => run('insert into categories (name, sort_order) values (?,?)', c.name, c.sort_order));
   products.forEach(p => run("insert into products (branch_id, code, name, unit, price, source, category, sort_order, barcode, market) values (null,?,?,?,?,'tong',?,?,?,?)", p.code.toUpperCase(), p.name, p.unit, p.price, p.category, p.sort_order, p.barcode, p.market_price ? 1 : 0));
   const ids = products.map((_, i) => i + 1);

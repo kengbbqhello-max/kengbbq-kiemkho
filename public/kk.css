@@ -23,3 +23,16 @@ h3.cat{margin:18px 0 8px;font-size:.95rem;color:var(--brand);text-transform:uppe
 tr.cat td{background:var(--fill);font-weight:800;color:var(--brand);text-transform:uppercase;font-size:.8rem;letter-spacing:.04em}
 @media (max-width:700px){.page-head > .row{flex:1 1 100% !important;width:100%}.page-head > .row > *{flex:1 1 0}.page-head > button{width:100%}}
 input.plan{width:92px !important;min-width:0;padding:9px 10px;text-align:right}
+/* Tồn đầu kỳ: trên điện thoại mỗi mặt hàng một khối, tên ở trên, hai ô ở dưới */
+.page-head > .row.wrap { flex-wrap: wrap; align-items: center; }
+@media (max-width: 600px) {
+  .page-head > .row.wrap > button { flex: 1 1 40%; }
+  .page-head > .row.wrap > a { flex: 1 1 100%; }
+  table.opening, table.opening tbody, table.opening tr.cat, table.opening tr.cat td { display: block; width: 100%; min-width: 0; }
+  table.opening thead { display: none; }
+  table.opening tr[data-p] { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 10px 0; }
+  table.opening tr[data-p] td { display: block; border: 0; padding: 0 4px; text-align: left; }
+  table.opening tr[data-p] td:first-child { grid-column: 1 / -1; white-space: normal; }
+  table.opening td[data-l]::before { content: attr(data-l); display: block; font-size: 11px; opacity: .7; margin-bottom: 3px; }
+  table.opening input.plan { width: 100% !important; }
+}

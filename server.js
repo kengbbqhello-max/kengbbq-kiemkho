@@ -58,6 +58,9 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   db.exec('create table if not exists branch_categories (branch_id integer not null, name text not null, primary key (branch_id, name))'); // phân loại do quản lý/leader chi nhánh tự thêm
   db.exec('create table if not exists min_stock (branch_id integer not null, product_id integer not null, min_qty real not null, primary key (branch_id, product_id))'); // tồn tối thiểu từng sản phẩm ở từng chi nhánh
   db.exec('create table if not exists buy_plan (branch_id integer not null, product_id integer not null, qty real not null, user_id integer, updated_at text not null, primary key (branch_id, product_id))'); // số lượng dự kiến mua
+  db.exec('create table if not exists opening (branch_id integer not null, product_id integer not null, qty real not null, price integer not null default 0, user_id integer, updated_at text not null, primary key (branch_id, product_id))'); // tồn đầu kỳ: ai nhập, lúc nào
+  db.exec('create table if not exists audit (id integer primary key autoincrement, branch_id integer not null, user_id integer, at text not null, what text not null, before_text text not null default \'\', after_text text not null default \'\')'); // lịch sử sửa số liệu
+  db.exec('create table if not exists branch_price (branch_id integer not null, product_id integer not null, price integer not null, primary key (branch_id, product_id))'); // giá mặc định riêng của chi nhánh
   const q = (sql, ...a) => db.prepare(sql).all(...a), q1 = (sql, ...a) => db.prepare(sql).get(...a), run = (sql, ...a) => db.prepare(sql).run(...a);
   const tx = fn => { db.exec('begin'); try { const r = fn(); db.exec('commit'); return r; } catch (e) { db.exec('rollback'); throw e; } };
   const now = () => new Date(), todayStr = () => dateStr(now());
@@ -90,7 +93,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
 
   // ---------- hàng hóa, tồn kho ----------
   function upsertStock(b, productId, { inQty = 0, price = 0 }) {
-    const p = q1('select price from products where id = ?', productId), s = q1('select * from stock where branch_id = ? and product_id = ?', b, productId), np = price > 0 ? price : s?.price || p.price || 0;
+    const p = q1('select coalesce((select price from branch_price bp where bp.branch_id = ? and bp.product_id = x.id), x.price) price from products x where x.id = ?', b, productId), s = q1('select * from stock where branch_id = ? and product_id = ?', b, productId), np = price > 0 ? price : s?.price || p.price || 0;
     if (s) run('update stock set in_qty = in_qty + ?, price = ? where branch_id = ? and product_id = ?', inQty, np, b, productId);
     else run('insert into stock (branch_id, product_id, in_qty, price) values (?,?,?,?)', b, productId, inQty, np);
   }
@@ -149,7 +152,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   // ---------- API ----------
   const routes = [];
   const R = (method, pattern, fn, open = false) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, open });
-  R('GET', '/api/auth/hint', () => ({ hint: demo ? 'Tài khoản demo: admin (TỔNG, xem tất cả chi nhánh), ql1 (quản lý Q1), lead1 (leader Q1), nv1 (nhân viên Q1), ql2, nv2 (Quận 3) · Mật khẩu: demo1234' : '' }), true);
+  R('GET', '/api/auth/hint', () => ({ hint: demo ? 'Tài khoản demo: admin (TỔNG, xem tất cả chi nhánh), ql1 (quản lý Q1), lead1 (leader Q1), nv1 (nhân viên Q1), ql2, nv2 (Quận 3), ql3 (Quận 7 mới mở, thử tồn đầu kỳ) · Mật khẩu: demo1234' : '' }), true);
   R('POST', '/api/auth/login', ({ body }, res) => {
     const u = q1('select * from users where username = ?', String(body.username ?? '').trim().toLowerCase());
     if (!u || !u.active || !checkPw(String(body.password ?? ''), u.pass)) throw bad('Sai tên đăng nhập hoặc mật khẩu', 401);
@@ -165,7 +168,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
 
   // tổng quan: trạng thái từng chi nhánh hôm nay
   R('GET', '/api/overview', ({ user, req, query }) => {
-    const ids = scopeIds(user, req, query), t = todayStr(), mgr = isMgr(user), br = activeBranches().filter(b => ids.includes(b.id));
+    needMgr(user); const ids = scopeIds(user, req, query), t = todayStr(), mgr = isMgr(user), br = activeBranches().filter(b => ids.includes(b.id));
     return { today: t, branches: br.map(b => {
       const ck = checkOf(b.id, t), st = stockRows([b.id], mgr), out = { id: b.id, name: b.name, check: ck?.status === 'chot' ? 'chot' : 'mo', items: st.length, low_count: lowItems([b.id]).length, receipts_today: q1('select count(*) n from receipts where branch_id = ? and date = ?', b.id, t).n, waste_pending: q1("select count(*) n from waste where branch_id = ? and status = 'cho'", b.id).n };
       if (isChain(user)) { out.stock_value = st.reduce((s, r) => s + r.value, 0); // dashboard tổng (tiền, tổng chuỗi): chỉ quản lý chuỗi out.no_price = st.filter(r => r.no_price).length;
@@ -184,7 +187,8 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   // sản phẩm
   R('GET', '/api/products', ({ user, req, query }) => {
     const ids = scopeIds(user, req, query), mgr = isMgr(user), mins = minMap(ids); // tồn min chỉ hiện khi xem một chi nhánh
-    return q(`select p.* from products p where p.active = 1 and (p.branch_id is null or p.branch_id in (${inList(ids)})) order by ${PORD}`).map(p => ({ ...productOut(p, mgr), ...(ids.length === 1 ? { min: mins.get(ids[0] + ':' + p.id) || 0 } : {}) }));
+    const bp = new Map(ids.length === 1 ? (q('select product_id, price from branch_price where branch_id = ?', ids[0])).map(x => [x.product_id, x.price]) : []);
+    return q(`select p.* from products p where p.active = 1 and (p.branch_id is null or p.branch_id in (${inList(ids)})) order by ${PORD}`).map(p => ({ ...productOut(p, mgr), ...(mgr && bp.has(p.id) ? { price: bp.get(p.id), branch_price: true } : {}), ...(ids.length === 1 ? { min: mins.get(ids[0] + ':' + p.id) || 0 } : {}) }));
   });
   R('POST', '/api/min', ({ user, body }) => { // quản lý/leader đặt tồn tối thiểu cho sản phẩm ở chi nhánh mình; 0 là bỏ cảnh báo
     needMgr(user); const b = writeBranch(user), pid = int(body.product_id, 'hàng', { min: 1 }), mn = qty(body.min_qty, 'tồn min', { min: 0 }); if (!visible(b, pid)) throw bad('Không tìm thấy hàng', 404);
@@ -193,13 +197,13 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     return { ok: true };
   });
   R('POST', '/api/plan', ({ user, body }) => { // lưu số lượng dự kiến mua; dòng nào để trống hoặc 0 thì xóa, không bắt buộc nhập đủ
-    const b = writeBranch(user), items = Array.isArray(body.items) ? body.items : []; if (items.length > 500) throw bad('Quá nhiều dòng');
+    needMgr(user); const b = writeBranch(user), items = Array.isArray(body.items) ? body.items : []; if (items.length > 500) throw bad('Quá nhiều dòng');
     return tx(() => { let saved = 0, cleared = 0; for (const i of items) { const pid = int(i.product_id, 'hàng', { min: 1 }); if (!visible(b, pid)) throw bad('Có mặt hàng không tồn tại', 404);
       if (i.qty === '' || i.qty === null || i.qty === undefined || Number(i.qty) === 0) { run('delete from buy_plan where branch_id = ? and product_id = ?', b, pid); cleared++; }
       else { run('insert into buy_plan (branch_id, product_id, qty, user_id, updated_at) values (?,?,?,?,?) on conflict(branch_id, product_id) do update set qty = excluded.qty, user_id = excluded.user_id, updated_at = excluded.updated_at', b, pid, qty(i.qty, 'số lượng dự kiến'), user.id, now().toISOString()); saved++; } }
       return { ok: true, saved, cleared }; });
   });
-  R('GET', '/api/low', ({ user, req, query }) => lowItems(scopeIds(user, req, query)));
+  R('GET', '/api/low', ({ user, req, query }) => { needMgr(user); return lowItems(scopeIds(user, req, query)); });
   R('POST', '/api/products', ({ user, body }) => {
     needMgr(user); const b = writeBranch(user), code = str(body.code, 'mã hàng', 40).toUpperCase(), name = str(body.name, 'tên hàng', 120), unit = str(body.unit, 'đơn vị', 20), price = money(body.price), category = str(body.category, 'phân loại', 40, false), id = Number(body.id) || 0; if (category && !catExists(b, category)) throw bad('Phân loại chưa có. Hãy bấm "Thêm phân loại" trước.');
     if (id) { const p = q1('select * from products where id = ? and branch_id = ?', id, b); if (!p) throw bad('Chỉ sửa được hàng do chi nhánh tự thêm', 403);
@@ -214,13 +218,15 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   });
   R('GET', '/api/stock', ({ user, req, query }) => {
     const ids = scopeIds(user, req, query), mgr = isMgr(user), rows = stockRows(ids, mgr), br = activeBranches();
+    // nhân viên chỉ cần danh sách hàng để báo hủy: không trả số tồn (giữ kiểm kho "mù")
+    if (!mgr) return { rows: rows.map(({ qty, min, low, ...r }) => r) };
     return { rows, ...(mgr ? { by_branch: br.filter(b => ids.includes(b.id)).map(b => { const r = rows.filter(x => x.branch_id === b.id); return { id: b.id, name: b.name, items: r.length, value: r.reduce((s, x) => s + x.value, 0) }; }), total_value: rows.reduce((s, x) => s + x.value, 0) } : {}) };
   });
 
   // nhập hàng
   const receiptOut = (r, mgr) => { const items = q('select i.*, p.code, p.name, p.unit from receipt_items i join products p on p.id = i.product_id where i.receipt_id = ?', r.id);
     return { id: r.id, branch_id: r.branch_id, date: r.date, source: r.source, code: r.code, note: r.note, by: q1('select name from users where id = ?', r.user_id)?.name || '', created_at: r.created_at,
-      items: items.map(i => ({ code: i.code, name: i.name, unit: i.unit, qty: i.qty, ...(mgr ? { price: i.price, value: Math.round(i.qty * i.price) } : {}) })) }; };
+      items: items.map(i => ({ product_id: i.product_id, code: i.code, name: i.name, unit: i.unit, qty: i.qty, ...(mgr ? { price: i.price, value: Math.round(i.qty * i.price) } : {}) })) }; };
   R('GET', '/api/receipts', ({ user, req, query }) => {
     const ids = scopeIds(user, req, query), from = date(query.from, 'từ ngày'), to = date(query.to, 'đến ngày'), br = activeBranches(), mgr = isMgr(user);
     return q(`select * from receipts where branch_id in (${inList(ids)}) and date between ? and ? order by id desc limit 300`, from, to).map(r => ({ ...receiptOut(r, mgr), branch: br.find(b => b.id === r.branch_id)?.name || '' }));
@@ -241,8 +247,134 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     { code: 'BC01', name: 'Ba chỉ bò Mỹ', unit: 'kg', qty: 12, price: 295000 }, { code: 'RAU01', name: 'Rau xà lách', unit: 'kg', qty: 6, price: 28000 }, { code: 'NEW01', name: 'Sườn heo non', unit: 'kg', qty: 8, price: 165000 }] };
     return { text: JSON.stringify({ ...bill, sig: signBill(syncSecret, bill) }) }; });
 
+  // ---------- quản lý, leader sửa số liệu cũ (mọi lần sửa đều ghi lịch sử) ----------
+  const audit = (b, user, what, before, after) => run('insert into audit (branch_id, user_id, at, what, before_text, after_text) values (?,?,?,?,?,?)', b, user.id, now().toISOString(), what, before, after);
+  const mine = (user) => { needMgr(user); return writeBranch(user); };
+  // Phiếu nhập/hủy phát sinh lúc ts đã được tính vào lần chốt đầu tiên sau đó (nếu có), chưa thì còn nằm ở tồn hiện tại.
+  const absorbing = (b, pid, ts) => q1("select c.* from closes c join checks k on k.id = c.check_id where c.branch_id = ? and c.product_id = ? and k.closed_at >= ? order by k.closed_at limit 1", b, pid, ts);
+  const stockOk = (b, pid) => { const s = q1('select * from stock where branch_id = ? and product_id = ?', b, pid); if (s && avail(s) < 0) throw bad('Sửa như vậy thì tồn kho bị âm (đã có hàng hủy lấy từ số này)', 409); };
+  const shift = (b, pid, ts, col, delta) => { // col: 'in_qty' (nhập) hoặc 'huy_qty' (hủy); số đếm thực tế giữ nguyên nên chỉ xuất dùng của lần chốt đó đổi
+    if (!delta) return; const c = absorbing(b, pid, ts);
+    if (c) run('update closes set ' + col + ' = ?, used_qty = ? where check_id = ? and product_id = ?', r3(c[col] + delta), r3(c.used_qty + (col === 'in_qty' ? delta : -delta)), c.check_id, pid);
+    else { const s = q1('select * from stock where branch_id = ? and product_id = ?', b, pid); if (!s) return; run('update stock set ' + col + ' = ? where branch_id = ? and product_id = ?', r3(s[col] + delta), b, pid); stockOk(b, pid); }
+  };
+  const reprice = (b, pid, ts, from, to) => { // đổi giá thì đổi các lần chốt đang dùng giá cũ, tới lần nhập hàng kế tiếp
+    if (from === to) return; const next = (q1('select min(r.created_at) t from receipts r join receipt_items i on i.receipt_id = r.id where r.branch_id = ? and i.product_id = ? and r.created_at > ?', b, pid, ts)).t;
+    run('update closes set price = ? where branch_id = ? and product_id = ? and price = ? and check_id in (select id from checks where branch_id = ? and closed_at >= ? and closed_at < ?)', to, b, pid, from, b, ts, next || '9999');
+    if (!next) run('update stock set price = ? where branch_id = ? and product_id = ? and price = ?', to, b, pid, from);
+  };
+
+  // phiếu nhập: sửa số lượng, giá (số lượng 0 là bỏ dòng) hoặc xóa cả phiếu
+  const changeReceipt = (user, id, edits, note) => {
+    const b = mine(user), r = q1('select * from receipts where id = ? and branch_id = ?', int(id, 'phiếu', { min: 1 }), b); if (!r) throw bad('Không tìm thấy phiếu', 404);
+    return tx(() => {
+      const rows = q('select i.*, p.name, p.unit from receipt_items i join products p on p.id = i.product_id where i.receipt_id = ?', r.id), old = new Map();
+      for (const x of rows) { const o = old.get(x.product_id); old.set(x.product_id, { qty: r3((o?.qty || 0) + x.qty), price: x.price, name: x.name, unit: x.unit }); }
+      const text = list => list.map(x => `${x.name}: ${x.qty} ${x.unit}, giá ${x.price}`).join('; '), after = [];
+      for (const e of edits || []) if (!old.has(Number(e.product_id))) throw bad('Chỉ sửa được mặt hàng đã có trong phiếu. Hàng thiếu thì nhập phiếu mới.');
+      for (const [pid, o] of old) {
+        const e = edits ? edits.find(x => Number(x.product_id) === pid) : { qty: 0 };
+        const n = e ? qty(e.qty, `số lượng ${o.name}`, { min: 0 }) : o.qty, price = e && e.price !== undefined && e.price !== '' && edits ? money(e.price) : o.price;
+        shift(b, pid, r.created_at, 'in_qty', r3(n - o.qty)); reprice(b, pid, r.created_at, o.price, price);
+        run('delete from receipt_items where receipt_id = ? and product_id = ?', r.id, pid);
+        if (n > 0) { run('insert into receipt_items (receipt_id, product_id, qty, price) values (?,?,?,?)', r.id, pid, n, price); after.push({ ...o, qty: n, price }); }
+      }
+      if (!after.length) run('delete from receipts where id = ?', r.id); else run('update receipts set note = ? where id = ?', note ?? r.note, r.id);
+      audit(b, user, `${after.length ? 'Sửa' : 'Xóa'} phiếu nhập ngày ${r.date}${r.code ? ' (bill ' + r.code + ')' : ''}`, text([...old.values()]), text(after));
+      return { ok: true };
+    });
+  };
+  R('POST', '/api/receipts/:id/edit', ({ user, params, body }) => { if (!Array.isArray(body.items)) throw bad('Thiếu danh sách hàng'); return changeReceipt(user, params.id, body.items, str(body.note, 'ghi chú', 300, false)); });
+  R('POST', '/api/receipts/:id/delete', ({ user, params }) => changeReceipt(user, params.id, null));
+
+  // sửa số đếm của một ngày đã chốt: xuất dùng ngày đó và tồn đầu của lần kế tiếp tự tính lại
+  R('POST', '/api/check/edit', ({ user, body }) => {
+    const b = mine(user), d = date(body.date, 'ngày'), pid = int(body.product_id, 'hàng', { min: 1 }), n = qty(body.actual, 'số đếm thực tế', { min: 0 });
+    const c = q1("select c.*, k.closed_at, p.name from closes c join checks k on k.id = c.check_id join products p on p.id = c.product_id where c.branch_id = ? and c.date = ? and c.product_id = ?", b, d, pid);
+    if (!c) throw bad('Không có số đã chốt của mặt hàng này trong ngày đó', 404);
+    return tx(() => {
+      const delta = r3(n - c.actual_qty); if (!delta) return { ok: true };
+      run('update closes set actual_qty = ?, used_qty = ? where check_id = ? and product_id = ?', n, r3(c.used_qty - delta), c.check_id, pid);
+      const nx = q1('select c.* from closes c join checks k on k.id = c.check_id where c.branch_id = ? and c.product_id = ? and k.closed_at > ? order by k.closed_at limit 1', b, pid, c.closed_at);
+      if (nx) run('update closes set open_qty = ?, used_qty = ? where check_id = ? and product_id = ?', r3(nx.open_qty + delta), r3(nx.used_qty + delta), nx.check_id, pid);
+      else { const s = q1('select * from stock where branch_id = ? and product_id = ?', b, pid); run('update stock set open_qty = ? where branch_id = ? and product_id = ?', r3(s.open_qty + delta), b, pid); stockOk(b, pid); }
+      audit(b, user, `Sửa số đếm ngày ${d}: ${c.name}`, String(c.actual_qty), String(n));
+      return { ok: true };
+    });
+  });
+
+  // phiếu hủy: sửa số lượng, lý do hoặc xóa, kể cả phiếu đã duyệt
+  const changeWaste = (user, id, body) => {
+    const b = mine(user), x = q1('select w.*, p.name, p.unit from waste w join products p on p.id = w.product_id where w.id = ? and w.branch_id = ?', int(id, 'phiếu', { min: 1 }), b); if (!x) throw bad('Không tìm thấy phiếu', 404);
+    const n = body ? qty(body.qty, 'số lượng') : 0, reason = body ? str(body.reason, 'lý do', 500) : '';
+    return tx(() => {
+      if (x.status === 'duyet') shift(b, x.product_id, x.decided_at, 'huy_qty', r3(n - x.qty));
+      if (body) run('update waste set qty = ?, reason = ? where id = ?', n, reason, x.id); else run('delete from waste where id = ?', x.id);
+      audit(b, user, `${body ? 'Sửa' : 'Xóa'} phiếu hủy: ${x.name}`, `${x.qty} ${x.unit}, ${x.reason}`, body ? `${n} ${x.unit}, ${reason}` : '');
+      return { ok: true };
+    });
+  };
+  R('POST', '/api/waste/:id/edit', ({ user, params, body }) => changeWaste(user, params.id, body));
+  R('POST', '/api/waste/:id/delete', ({ user, params }) => changeWaste(user, params.id, null));
+
+  // giá mặc định riêng của chi nhánh cho hàng Kho Tổng (để trống hoặc 0 là về lại giá Kho Tổng)
+  R('POST', '/api/products/price', ({ user, body }) => {
+    const b = mine(user), pid = int(body.product_id, 'hàng', { min: 1 }), p = visible(b, pid); if (!p || p.branch_id != null) throw bad('Chỉ đặt giá riêng cho hàng Kho Tổng', 400);
+    const old = (q1('select price from branch_price where branch_id = ? and product_id = ?', b, pid))?.price ?? p.price, v = body.price === '' || body.price === null || body.price === undefined ? 0 : money(body.price);
+    return tx(() => {
+      if (v) run('insert into branch_price (branch_id, product_id, price) values (?,?,?) on conflict(branch_id, product_id) do update set price = excluded.price', b, pid, v); else run('delete from branch_price where branch_id = ? and product_id = ?', b, pid);
+      run('update stock set price = ? where branch_id = ? and product_id = ? and price = ?', v || p.price, b, pid, old); // tồn đang tính theo giá mặc định cũ thì đổi theo
+      audit(b, user, `Giá mặc định: ${p.name}`, String(old), String(v || p.price));
+      return { ok: true };
+    });
+  });
+
+  R('GET', '/api/audit', ({ user, req, query }) => { needMgr(user); const ids = scopeIds(user, req, query), br = activeBranches();
+    return (q(`select a.*, u.name by_name from audit a left join users u on u.id = a.user_id where a.branch_id in (${inList(ids)}) order by a.id desc limit 200`)).map(x => ({ at: x.at, by: x.by_name || '', branch: br.find(b => b.id === x.branch_id)?.name || '', what: x.what, before: x.before_text, after: x.after_text })); });
+
+  // tồn đầu kỳ: nhập được cả sau khi đã chốt, khi đó chỉ xuất dùng của lần chốt đầu tiên tính lại
+  const hasClosed = b => !!q1("select 1 from checks where branch_id = ? and status = 'chot'", b);
+  const firstClose = (b, pid) => q1('select c.* from closes c join checks k on k.id = c.check_id where c.branch_id = ? and c.product_id = ? order by k.closed_at limit 1', b, pid);
+  R('GET', '/api/opening', ({ user, req, query }) => {
+    needMgr(user); const b = checkBranch(user, req, query);
+    return { branch_id: b, closed: hasClosed(b), rows: q(`select p.id product_id, p.code, p.name, p.unit, p.category, coalesce((select price from branch_price bp where bp.branch_id = ? and bp.product_id = p.id), p.price) default_price, o.qty, o.price, o.updated_at, u.name by_name from products p left join opening o on o.product_id = p.id and o.branch_id = ? left join users u on u.id = o.user_id where p.active = 1 and (p.branch_id is null or p.branch_id = ?) order by ${PORD}`, b, b, b) };
+  });
+  R('POST', '/api/opening', ({ user, body }) => { // lưu từng phần: chỉ gửi dòng đã đổi; để trống số lượng là bỏ dòng đó
+    const b = mine(user), items = Array.isArray(body.items) ? body.items : []; if (items.length > 1000) throw bad('Quá nhiều dòng');
+    const blank = v => v === '' || v === null || v === undefined;
+    return tx(() => { let saved = 0, cleared = 0; const closed = hasClosed(b);
+      for (const i of items) {
+        const pid = int(i.product_id, 'hàng', { min: 1 }), p = visible(b, pid); if (!p) throw bad('Có mặt hàng không tồn tại', 404);
+        const s = q1('select * from stock where branch_id = ? and product_id = ?', b, pid), o = q1('select * from opening where branch_id = ? and product_id = ?', b, pid);
+        if (blank(i.qty)) {
+          if (!blank(i.price)) throw bad(`${p.name}: có giá vốn nhưng chưa nhập số lượng`);
+          if (closed) throw bad(`${p.name}: đã chốt kiểm kho nên không bỏ dòng được. Đầu kỳ không có hàng thì nhập 0.`, 409);
+          run('delete from opening where branch_id = ? and product_id = ?', b, pid);
+          if (s) { run('update stock set open_qty = 0 where branch_id = ? and product_id = ?', b, pid);
+            if (!s.in_qty && !s.huy_qty && !q1("select 1 from waste where branch_id = ? and product_id = ? and status = 'cho'", b, pid)) run('delete from stock where branch_id = ? and product_id = ?', b, pid); }
+          cleared++; continue;
+        }
+        const n = qty(i.qty, `số lượng ${p.name}`, { min: 0 }), price = blank(i.price) ? 0 : money(i.price), first = firstClose(b, pid);
+        run('insert into opening (branch_id, product_id, qty, price, user_id, updated_at) values (?,?,?,?,?,?) on conflict(branch_id, product_id) do update set qty = excluded.qty, price = excluded.price, user_id = excluded.user_id, updated_at = excluded.updated_at', b, pid, n, price, user.id, now().toISOString());
+        const def = (q1('select price from branch_price where branch_id = ? and product_id = ?', b, pid))?.price ?? p.price;
+        if (first) { // đã qua lần chốt đầu: sửa lần chốt đó, tồn hiện tại không đổi
+          run('update closes set open_qty = ?, used_qty = ? where check_id = ? and product_id = ?', n, r3(first.used_qty + n - first.open_qty), first.check_id, pid);
+          if (price) reprice(b, pid, '', first.price, price);
+          audit(b, user, `Sửa tồn đầu kỳ: ${p.name}`, `${first.open_qty} ${p.unit}, giá ${first.price}`, `${n} ${p.unit}, giá ${price || first.price}`);
+        } else {
+          const np = price || (s?.in_qty ? s.price : def) || 0; // giá trống: giữ giá đã nhập hàng, chưa có thì giá mặc định
+          if (s) run('update stock set open_qty = ?, price = ? where branch_id = ? and product_id = ?', n, np, b, pid);
+          else run('insert into stock (branch_id, product_id, open_qty, price) values (?,?,?,?)', b, pid, n, np);
+          stockOk(b, pid);
+          if (o) audit(b, user, `Sửa tồn đầu kỳ: ${p.name}`, `${o.qty} ${p.unit}`, `${n} ${p.unit}`);
+        }
+        saved++;
+      }
+      return { ok: true, saved, cleared }; });
+  });
+
   // kiểm kho cuối ngày
-  const checkBranch = (user, req, query) => { if (user.branch_id) return user.branch_id; const ids = scopeIds(user, req, query); if (ids.length !== 1) throw bad('Hãy chọn một chi nhánh để xem phiếu kiểm'); return ids[0]; };
+  const checkBranch = (user, req, query) => { if (user.branch_id) return user.branch_id; const ids = scopeIds(user, req, query); if (ids.length !== 1) throw bad('Hãy chọn một chi nhánh để xem'); return ids[0]; };
   R('GET', '/api/check', ({ user, req, query }) => checkView(user, checkBranch(user, req, query), query.date ? date(query.date) : todayStr()));
   R('GET', '/api/check/history', ({ user, req, query }) => { needMgr(user); const ids = scopeIds(user, req, query), br = activeBranches();
     return q(`select c.id, c.branch_id, c.date, c.closed_at, ifnull(sum(l.used_qty * l.price), 0) used_value, count(l.product_id) items from checks c left join closes l on l.check_id = c.id where c.branch_id in (${inList(ids)}) and c.status = 'chot' group by c.id order by c.date desc, c.id desc limit 60`).map(r => ({ ...r, used_value: Math.round(r.used_value), branch: br.find(b => b.id === r.branch_id)?.name || '' })); });
@@ -266,7 +398,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
         run('update stock set open_qty = ?, in_qty = 0, huy_qty = 0, price = ? where branch_id = ? and product_id = ?', act, pr, b, r.product_id); }
       run("update checks set status = 'chot', closed_by = ?, closed_at = ? where id = ?", user.id, now().toISOString(), ck.id);
     });
-    return { ok: true, low: lowItems([b]) }; // báo ngay những hàng dưới tồn min sau khi chốt
+    return { ok: true, low: isMgr(user) ? lowItems([b]) : [] }; // báo ngay những hàng dưới tồn min sau khi chốt
   });
   R('POST', '/api/check/reopen', ({ user }) => { // mở lại chỉ khi là phiếu chốt gần nhất và chưa có nhập/hủy nào phát sinh sau đó
     needMgr(user); const b = writeBranch(user), ck = q1("select * from checks where branch_id = ? and status = 'chot' order by date desc, id desc limit 1", b); if (!ck) throw bad('Chưa có phiếu nào đã chốt');
@@ -380,7 +512,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const demo = process.argv.includes('--demo'), port = Number(process.env.PORT) || (demo ? 3501 : 3511);
   let dbPath = ':memory:'; if (!demo) { fs.mkdirSync(path.join(ROOT, 'data'), { recursive: true }); dbPath = path.join(ROOT, 'data', 'kiemkho.db'); }
   const { seedDemo } = demo ? await import('./demo-data.js') : {}, { readKho } = demo ? await import('./scripts/kho-source.js') : {}, kho = demo ? readKho() : null; // demo: lấy hàng thật từ Kho Tổng (chỉ đọc)
-  const { server, firstAdminNote } = createApp({ dbPath, demo, seed: demo ? a => seedDemo({ ...a, kho }) : undefined, syncSecret: process.env.SYNC_SECRET || (demo ? 'demo-sync-secret' : '') });
+  const { server, firstAdminNote } = createApp({ dbPath, demo, seed: demo ? a => seedDemo({ ...a, kho, newBranch: true }) : undefined, syncSecret: process.env.SYNC_SECRET || (demo ? 'demo-sync-secret' : '') });
   if (firstAdminNote) { fs.writeFileSync(path.join(ROOT, 'data', 'MAT-KHAU-QUAN-LY.txt'), `Tài khoản: admin (TỔNG, xem tất cả chi nhánh)\nMật khẩu: ${firstAdminNote}\nĐăng nhập xong hãy đổi mật khẩu rồi xóa file này.\n`); console.log('Lần chạy đầu: mật khẩu admin nằm trong data/MAT-KHAU-QUAN-LY.txt'); }
   server.listen(port, () => console.log(`KIỂM KHO CN${demo ? ' (DEMO)' : ''}: http://localhost:${port}`));
 }
