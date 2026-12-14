@@ -1,6 +1,8 @@
-// Lớp truy cập Postgres dùng chung. Viết câu SQL với dấu ? như bản SQLite cũ, ở đây đổi thành $1, $2...
-// Bộ chạy (executor) có 2 loại: postgres.js (Supabase thật) và PGlite (kiểm thử trên máy).
-import postgres from 'postgres';
+// Lớp truy cập Postgres dùng chung (node-postgres / pg@^8.23.1).
+import { Pool, types } from 'pg';
+
+types.setTypeParser(20, Number);   // bigint -> Number
+types.setTypeParser(1700, Number); // numeric -> Number
 
 const toPg = text => { let n = 0; return text.replace(/\?/g, () => '$' + ++n); };
 
@@ -10,7 +12,6 @@ function wrap(exec, transaction) {
     get: async (text, ...p) => (await exec(toPg(text), p)).rows[0],
     run: async (text, ...p) => ({ changes: (await exec(toPg(text), p)).count }),
     insert: async (text, ...p) => (await exec(toPg(text) + ' RETURNING id', p)).rows[0].id,
-    // Chạy fn trong 1 transaction: lỗi thì hoàn tác toàn bộ. Không lồng transaction.
     tx: fn => {
       if (!transaction) throw new Error('Không lồng transaction');
       return transaction(exec2 => fn(wrap(exec2, null)));
@@ -19,32 +20,81 @@ function wrap(exec, transaction) {
   return db;
 }
 
-// Supabase: kết nối bằng chuỗi kết nối "Transaction pooler" (cổng 6543), mỗi yêu cầu mở 1 kết nối ngắn.
-// ssl mặc định bật (trừ máy cục bộ). Qua Hyperdrive thì tắt: Hyperdrive tự lo mã hóa tới Supabase.
-export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url) } = {}) {
-  const sql = postgres(url, {
-    ssl: ssl ? 'require' : false, max: 5, prepare: false, fetch_types: false, idle_timeout: 5, connect_timeout: 10,
-    types: { // bigint (đếm, tiền) và numeric (SUM) trả về số thường như SQLite cũ
-      bigint: { to: 20, from: [20], parse: Number, serialize: String },
-      numeric: { to: 1700, from: [1700], parse: Number, serialize: String },
-    },
+export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), max = 3 } = {}) {
+  const stats = { dbMs: 0, queries: 0 };
+  const pool = new Pool({
+    connectionString: url,
+    max,
+    ssl: ssl ? { rejectUnauthorized: false } : false,
+    connectionTimeoutMillis: 10_000,
+    idleTimeoutMillis: 5_000,
   });
-  const exec = s => async (text, params) => { const r = await s.unsafe(text, params); return { rows: r, count: r.count }; };
-  return { db: wrap(exec(sql), fn => sql.begin(tx => fn(exec(tx)))), close: () => sql.end({ timeout: 2 }) };
+  const exec = s => async (text, params) => {
+    const t0 = Date.now();
+    const r = await s.query(text, params);
+    stats.dbMs += Date.now() - t0;
+    stats.queries++;
+    return { rows: r.rows, count: r.rowCount ?? 0 };
+  };
+  const db = wrap(exec(pool), async fn => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const out = await fn(wrap(exec(client), null));
+      await client.query('COMMIT');
+      return out;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
+  });
+  return { db, stats, close: () => pool.end().catch(() => {}) };
 }
 
-// Chỉ dùng cho yêu cầu GET: cùng một câu đọc trong một yêu cầu thì chỉ hỏi database một lần (vd tra tên chi nhánh cho từng dòng). Có ghi thì bỏ hết số đã nhớ.
 export function readCache(db) {
   const seen = new Map();
   const memo = kind => (text, ...p) => {
-    const k = kind + text + JSON.stringify(p); if (!seen.has(k)) seen.set(k, db[kind](text, ...p));
-    return seen.get(k).then(r => Array.isArray(r) ? r.map(x => ({ ...x })) : r && { ...r }); // trả bản sao để nơi nhận sửa không ảnh hưởng nhau
+    const k = kind + text + JSON.stringify(p);
+    if (!seen.has(k)) seen.set(k, db[kind](text, ...p));
+    return seen.get(k).then(r => Array.isArray(r) ? r.map(x => ({ ...x })) : r && { ...r });
   };
   const write = kind => (...a) => { seen.clear(); return db[kind](...a); };
   return { all: memo('all'), get: memo('get'), run: write('run'), insert: write('insert'), tx: write('tx') };
 }
 
-// PGlite = Postgres thật chạy trong bộ nhớ, dùng cho kiểm thử.
+export async function edgeCacheJson(request, waitUntil, key, ttlSec, loader, { bypass = false, swrMs = 0 } = {}) {
+  const hasCache = typeof caches !== 'undefined' && request;
+  if (!hasCache) return loader();
+  const origin = new URL(request.url).origin;
+  const req = new Request(`${origin}/__cache/${encodeURIComponent(key)}`);
+  let cache;
+  try { cache = await caches.open('keng-v1'); } catch { return loader(); }
+  const put = data => {
+    const res = new Response(JSON.stringify(data), {
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${ttlSec}` },
+    });
+    const p = cache.put(req, res).catch(() => {});
+    if (waitUntil) waitUntil(p);
+  };
+  if (!bypass) {
+    const hit = await cache.match(req).catch(() => null);
+    if (hit) {
+      try {
+        const data = await hit.json();
+        if (swrMs > 0 && data && typeof data._at === 'number' && Date.now() - data._at > swrMs && waitUntil) {
+          waitUntil(Promise.resolve().then(loader).then(fresh => { if (fresh) put({ ...fresh, _at: Date.now() }); }).catch(() => {}));
+        }
+        return data;
+      } catch {}
+    }
+  }
+  const fresh = await loader();
+  if (fresh !== undefined && fresh !== null) put(swrMs > 0 ? { ...fresh, _at: Date.now() } : fresh);
+  return fresh;
+}
+
 export function wrapPglite(pg) {
   const exec = s => async (text, params) => { const r = await s.query(text, params); return { rows: r.rows, count: r.affectedRows ?? r.rows.length }; };
   return wrap(exec(pg), fn => pg.transaction(tx => fn(exec(tx))));

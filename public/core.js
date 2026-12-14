@@ -32,7 +32,7 @@ export async function api(path, { method = 'GET', body } = {}) {
   const branch = localStorage.getItem('nv-branch'); // quản lý tất cả chi nhánh: chi nhánh đang chọn
   const res = await fetch(path, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(branch ? { 'X-Branch': branch } : {}) }, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && !path.startsWith('/api/auth/')) { location.reload(); throw new Error('Vui lòng đăng nhập'); }
+  if (res.status === 401 && !path.startsWith('/api/auth/')) { try { sessionStorage.removeItem('me:v1'); } catch {} location.reload(); throw new Error('Vui lòng đăng nhập'); }
   if (!res.ok) throw new Error(data.error || 'Có lỗi xảy ra');
   return data;
 }
@@ -44,7 +44,18 @@ export function toast(msg, isError = false) {
   t.textContent = msg; t.className = isError ? 'err' : ''; t.style.display = 'block';
   clearTimeout(t._h); t._h = setTimeout(() => (t.style.display = 'none'), isError ? 5000 : 2500);
 }
-export const safe = fn => async (...a) => { try { return await fn(...a); } catch (e) { toast(e.message, true); } };
+export const safe = fn => {
+  let busy = false;
+  return async function (...a) {
+    if (busy) return;
+    const ev = a[0], btn = ev?.submitter || (ev?.currentTarget?.matches?.('button') ? ev.currentTarget : ev?.currentTarget?.querySelector?.('button[type="submit"], button.primary'));
+    busy = true;
+    const prevDis = btn?.disabled;
+    if (btn && !prevDis) btn.disabled = true;
+    try { return await fn.apply(this, a); } catch (e) { toast(e.message, true); }
+    finally { busy = false; if (btn && !prevDis) btn.disabled = false; }
+  };
+};
 
 // Hộp thoại: trả về phần tử <dialog>; nút có data-close đóng hộp.
 export function modal(html, cls = '') {

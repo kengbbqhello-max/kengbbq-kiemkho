@@ -15,10 +15,10 @@
     "test:cloud": "node --test test/cloud-kk.test.js test/cloud-sso.test.js test/cloud-summary.test.js",
     "demo:cloud": "node demo-cloud.mjs"
   },
-  "dependencies": {
-    "postgres": "^4.3.0"
-  },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.3"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

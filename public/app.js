@@ -1,7 +1,7 @@
 // KIỂM KHO CN (Kẻng BBQ): nhập hàng, kiểm kho cuối ngày, tồn kho, xuất dùng, hủy hàng. Giao diện dùng chung bộ style của Kẻng.
 import { $, $$, api, post, esc, vnd, num, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T } from '/core.js';
-import { buildXlsx } from '/xlsx-lite.js';
-import { parseOpening } from '/ton-dau-excel.js';
+
+const xlsx = async (file, sheets) => { const { buildXlsx } = await import('/xlsx-lite.js'); download(new Blob([buildXlsx(sheets)], { type: XLSX_T }), file); };
 
 const me = { user: null, chain: false, mgr: false, demo: false, branches: [] };
 const ROLE = { quanly: 'Quản lý', leader: 'Leader', nhanvien: 'Nhân viên' };
@@ -11,7 +11,6 @@ const multi = () => me.branches.length > 1 && !me.user.branch_id;
 const canWrite = () => !!me.user.branch_id;
 const hm = ts => new Date(ts).toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 const sheet = (name, cols, rows) => ({ name, columns: cols.map(([label, type]) => ({ label, type })), header: cols.map(c => c[0]), rows });
-const xlsx = (file, sheets) => download(new Blob([buildXlsx(sheets)], { type: XLSX_T }), file);
 const canFix = () => canWrite() && me.mgr; // quản lý, leader của chi nhánh
 const viewOnly = () => canWrite() ? '' : `<div class="notice">${ic('alert')} Tài khoản tổng chỉ xem. Muốn thao tác, hãy đăng nhập tài khoản của chi nhánh.</div>`;
 const CAT = c => c || 'Chưa phân loại';
@@ -21,19 +20,25 @@ const opts = (list, sel) => list.map(p => `<option value="${p.id ?? p.product_id
 
 // ================= TỔNG QUAN =================
 async function tongQuan(el) {
-  const [d, low] = await Promise.all([api('/api/overview'), api('/api/low')]), mgr = me.chain; // số liệu tiền và tổng chuỗi: chỉ quản lý chuỗi
-  const card = b => `<div class="card"><h2>${gi('store')} ${esc(b.name)}</h2>
-    <ul class="list"><li><div><b>Kiểm kho hôm nay</b></div><span class="badge ${b.check === 'chot' ? 'ok' : 'warn'}">${b.check === 'chot' ? 'Đã chốt' : 'Chưa chốt'}</span></li>
-    <li><div><b>Phiếu nhập hôm nay</b></div><b>${b.receipts_today}</b></li>
-    <li><div><b>Phiếu hủy chờ duyệt</b></div><span class="badge ${b.waste_pending ? 'bad' : ''}">${b.waste_pending}</span></li>
-    <li><div><b>Số mặt hàng trong kho</b></div><b>${b.items}</b></li>
-    ${mgr ? `<li><div><b>Trị giá tồn kho</b><div class="muted">tính bằng giá nhập${b.no_price ? ` · ${b.no_price} mặt hàng chưa có giá` : ''}</div></div><b>${vnd(b.stock_value)}</b></li><li><div><b>Xuất dùng 7 ngày qua</b></div><b>${vnd(b.used_7d)}</b></li>` : ''}</ul></div>`;
-  el.innerHTML = `<div class="page-head"><div><h1>Tổng quan kho</h1><div class="upd">Hôm nay ${dmyFull(d.today)}</div></div></div>${viewOnlyTong()}
-    ${mgr && d.branches.length > 1 ? `<div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Tổng trị giá tồn kho</span></div><div class="big">${vnd(d.branches.reduce((s, b) => s + b.stock_value, 0))}</div><div class="muted">${d.branches.length} chi nhánh · giá nhập</div></div>
-      <div class="tile"><div class="kh">${gi('table')}<span>Xuất dùng 7 ngày</span></div><div class="big">${vnd(d.branches.reduce((s, b) => s + b.used_7d, 0))}</div></div>
-      <div class="tile ${d.branches.some(b => b.check !== 'chot') ? 'warn' : ''}"><div class="kh">${gi('checkc')}<span>Đã chốt kiểm kho hôm nay</span></div><div class="big">${d.branches.filter(b => b.check === 'chot').length}/${d.branches.length}</div></div></div>` : ''}
-    ${lowCard(low)}
-    <div class="grid2">${d.branches.map(card).join('') || '<div class="card empty">Chưa có chi nhánh nào. Hãy tạo chi nhánh ở KẺNG BBQ TỔNG.</div>'}</div>`;
+  const mgr = me.chain, swrKey = 'kk:ov:' + (localStorage.getItem('nv-branch') || 'all');
+  const paint = (d, low) => {
+    const card = b => `<div class="card"><h2>${gi('store')} ${esc(b.name)}</h2>
+      <ul class="list"><li><div><b>Kiểm kho hôm nay</b></div><span class="badge ${b.check === 'chot' ? 'ok' : 'warn'}">${b.check === 'chot' ? 'Đã chốt' : 'Chưa chốt'}</span></li>
+      <li><div><b>Phiếu nhập hôm nay</b></div><b>${b.receipts_today}</b></li>
+      <li><div><b>Phiếu hủy chờ duyệt</b></div><span class="badge ${b.waste_pending ? 'bad' : ''}">${b.waste_pending}</span></li>
+      <li><div><b>Số mặt hàng trong kho</b></div><b>${b.items}</b></li>
+      ${mgr ? `<li><div><b>Trị giá tồn kho</b><div class="muted">tính bằng giá nhập${b.no_price ? ` · ${b.no_price} mặt hàng chưa có giá` : ''}</div></div><b>${vnd(b.stock_value)}</b></li><li><div><b>Xuất dùng 7 ngày qua</b></div><b>${vnd(b.used_7d)}</b></li>` : ''}</ul></div>`;
+    el.innerHTML = `<div class="page-head"><div><h1>Tổng quan kho</h1><div class="upd">Hôm nay ${dmyFull(d.today)}</div></div></div>${viewOnlyTong()}
+      ${mgr && d.branches.length > 1 ? `<div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Tổng trị giá tồn kho</span></div><div class="big">${vnd(d.branches.reduce((s, b) => s + b.stock_value, 0))}</div><div class="muted">${d.branches.length} chi nhánh · giá nhập</div></div>
+        <div class="tile"><div class="kh">${gi('table')}<span>Xuất dùng 7 ngày</span></div><div class="big">${vnd(d.branches.reduce((s, b) => s + b.used_7d, 0))}</div></div>
+        <div class="tile ${d.branches.some(b => b.check !== 'chot') ? 'warn' : ''}"><div class="kh">${gi('checkc')}<span>Đã chốt kiểm kho hôm nay</span></div><div class="big">${d.branches.filter(b => b.check === 'chot').length}/${d.branches.length}</div></div></div>` : ''}
+      ${lowCard(low)}
+      <div class="grid2">${d.branches.map(card).join('') || '<div class="card empty">Chưa có chi nhánh nào. Hãy tạo chi nhánh ở KẺNG BBQ TỔNG.</div>'}</div>`;
+  };
+  try { const cached = JSON.parse(localStorage.getItem(swrKey) || 'null'); if (cached?.d && cached?.low) paint(cached.d, cached.low); } catch {}
+  const [d, low] = await Promise.all([api('/api/overview'), api('/api/low')]);
+  try { localStorage.setItem(swrKey, JSON.stringify({ d, low })); } catch {}
+  paint(d, low);
 }
 const lowTable = list => `<div class="table-wrap"><table><thead><tr>${new Set(list.map(x => x.branch_id)).size > 1 ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th></tr></thead><tbody>${list.map(x => `<tr>${new Set(list.map(y => y.branch_id)).size > 1 ? `<td>${esc(x.branch)}</td>` : ''}<td><b>${esc(x.name)}</b></td><td class="num">${num(x.qty)} ${esc(x.unit)}</td><td class="num">${num(x.min)}</td></tr>`).join('')}</tbody></table></div>`;
 const lowCard = list => list.length ? `<div class="card" style="border-color:rgba(192,86,42,.6)"><h2>${gi('alert')} Cần nhập hàng (${list.length} mặt hàng dưới tồn min)</h2>${lowTable(list)}<p style="margin:10px 0 0"><a href="#/can-nhap">Xem danh sách cần nhập, chia theo nguồn</a></p></div>` : '';
@@ -219,7 +224,7 @@ async function tonDau(el) {
   $('#im', el).onclick = () => $('#file', el).click();
   $('#file', el).onchange = safe(async e => {
     const f = e.target.files[0]; e.target.value = ''; if (!f) return;
-    await loadXlsx(); const wb = XLSX.read(await f.arrayBuffer()), r = parseOpening(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: '' }));
+    await loadXlsx(); const { parseOpening } = await import('/ton-dau-excel.js'); const wb = XLSX.read(await f.arrayBuffer()), r = parseOpening(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: true, defval: '' }));
     const byCode = new Map(trs().map(tr => [tr.dataset.code.toUpperCase(), tr])), errors = [...r.errors]; let n = 0;
     for (const it of r.items) { const tr = byCode.get(it.code); if (!tr) { errors.push(`Mã ${it.code} không có trong danh sách sản phẩm`); continue; } box(tr, 'q').value = it.qty; if (it.price !== '') box(tr, 'p').value = it.price; n++; }
     toast(`Đã điền ${n} dòng từ file. Kiểm tra rồi bấm Lưu.`);
@@ -316,40 +321,55 @@ const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQ
   { id: 'huy-hang', label: 'Hủy hàng', icon: 'alert', fn: huyHang }, { id: 'ton-kho', label: 'Tồn kho', icon: 'box', fn: tonKho, mgr: true }, { id: 'xuat-dung', label: 'Xuất dùng', icon: 'table', fn: xuatDung, mgr: true }, { id: 'san-pham', label: 'Sản phẩm', icon: 'tag', fn: sanPham, mgr: true }, { id: 'ton-dau', label: 'Tồn đầu kỳ', icon: 'box', fn: tonDau, mgr: true, hidden: true }, { id: 'lich-su', label: 'Lịch sử sửa', icon: 'table', fn: lichSu, mgr: true, hidden: true }];
 
 async function boot() {
-  let data; try { data = await api('/api/auth/me'); } catch { return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint); }
-  Object.assign(me, { user: data.user, chain: data.chain, mgr: data.mgr, demo: data.demo, branches: data.branches });
-  const items = ITEMS.filter(i => !i.mgr || me.mgr), ids = new Set(items.map(i => i.id)), tabs = items.slice(0, 4), menu = items.filter(i => !i.hidden), noMore = menu.length <= 4, roleLabel = me.chain ? 'TỔNG' : ROLE[me.user.role];
-  const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
-  const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
-  const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, "").trim()))}</span><div><b>${esc(me.user.name)}</b>${roleLabel}</div>`;
-  document.body.className = 'has-side';
-  document.body.innerHTML = `<aside class="side">${brand}<nav aria-label="Menu chính">${menu.map(link).join('')}</nav><div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
-    <header class="topbar">${brand}${noMore ? `<button class="icon-btn" style="margin-left:auto" data-pw aria-label="Đổi mật khẩu">${ic('key')}</button>` : ''}<button class="icon-btn" style="margin-left:${noMore ? '8px' : 'auto'}" data-logout aria-label="Đăng xuất">${ic('x')}</button></header><div id="branchBar" class="branch-bar"></div><main id="view" aria-live="polite"></main>
-    <nav class="tabbar" aria-label="Menu nhanh">${tabs.map(link).join('')}${noMore ? '' : `<button type="button" data-more><span class="ic">${gi('menu')}</span><span class="lbl">Thêm</span></button>`}</nav>
-    ${noMore ? '' : `<dialog class="sheet"><div style="display:flex;gap:12px;align-items:center">${meHtml}</div><nav>${menu.map(link).join('')}</nav><div class="row"><button data-pw>${ic('key')} Đổi mật khẩu</button><button data-logout class="danger">Đăng xuất</button></div><p style="margin-bottom:0"><button data-close style="width:100%">Đóng</button></p></dialog>`}`;
-  const sh = $('.sheet'), bar = $('#branchBar');
-  if (multi()) { const cur = localStorage.getItem('nv-branch') || 'all';
-    bar.innerHTML = `<label class="bb-label" for="branchSel">${gi('store')} Chi nhánh</label><select id="branchSel" aria-label="Chọn chi nhánh"><option value="all">Cả chuỗi</option>${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === cur ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
-    if (!me.branches.some(b => String(b.id) === cur)) localStorage.setItem('nv-branch', 'all');
-    $('#branchSel').onchange = e => { localStorage.setItem('nv-branch', e.target.value); route(); };
-  } else bar.innerHTML = `<span class="bb-label">${gi('store')} <b>${esc(me.branches[0]?.name || 'Chưa có chi nhánh')}</b></span>`;
-  document.body.onclick = safe(async e => {
-    const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;
-    if (t.hasAttribute('data-more')) return sh.showModal();
-    if (t.hasAttribute('data-close') && t.closest('.sheet')) return sh.close();
-    if (t.hasAttribute('data-logout')) { await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
-    if (t.hasAttribute('data-pw')) { sh?.open && sh.close(); changePassword(); }
-  });
-  sh?.addEventListener('click', e => { if (e.target.closest('a')) sh.close(); });
-  async function route() {
-    let id = location.hash.replace(/^#\/?/, '').split('?')[0];
-    if (!ids.has(id)) { if (id) return (location.hash = '#/' + items[0].id); id = items[0].id; }
-    $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
-    const view = $('#view'); view.innerHTML = '<p class="muted">Đang tải…</p>';
-    try { await items.find(i => i.id === id).fn(view); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
-    scrollTo(0, 0);
+  let cached = null;
+  try { cached = JSON.parse(sessionStorage.getItem('me:v1') || 'null'); } catch {}
+  let booted = false, routeFn = null;
+  const mount = data => {
+    Object.assign(me, { user: data.user, chain: data.chain, mgr: data.mgr, demo: data.demo, branches: data.branches });
+    const items = ITEMS.filter(i => !i.mgr || me.mgr), ids = new Set(items.map(i => i.id)), tabs = items.slice(0, 4), menu = items.filter(i => !i.hidden), noMore = menu.length <= 4, roleLabel = me.chain ? 'TỔNG' : ROLE[me.user.role];
+    const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
+    const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
+    const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, "").trim()))}</span><div><b>${esc(me.user.name)}</b>${roleLabel}</div>`;
+    document.body.className = 'has-side';
+    document.body.innerHTML = `<aside class="side">${brand}<nav aria-label="Menu chính">${menu.map(link).join('')}</nav><div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
+      <header class="topbar">${brand}${noMore ? `<button class="icon-btn" style="margin-left:auto" data-pw aria-label="Đổi mật khẩu">${ic('key')}</button>` : ''}<button class="icon-btn" style="margin-left:${noMore ? '8px' : 'auto'}" data-logout aria-label="Đăng xuất">${ic('x')}</button></header><div id="branchBar" class="branch-bar"></div><main id="view" aria-live="polite"></main>
+      <nav class="tabbar" aria-label="Menu nhanh">${tabs.map(link).join('')}${noMore ? '' : `<button type="button" data-more><span class="ic">${gi('menu')}</span><span class="lbl">Thêm</span></button>`}</nav>
+      ${noMore ? '' : `<dialog class="sheet"><div style="display:flex;gap:12px;align-items:center">${meHtml}</div><nav>${menu.map(link).join('')}</nav><div class="row"><button data-pw>${ic('key')} Đổi mật khẩu</button><button data-logout class="danger">Đăng xuất</button></div><p style="margin-bottom:0"><button data-close style="width:100%">Đóng</button></p></dialog>`}`;
+    const sh = $('.sheet'), bar = $('#branchBar');
+    if (multi()) { const cur = localStorage.getItem('nv-branch') || 'all';
+      bar.innerHTML = `<label class="bb-label" for="branchSel">${gi('store')} Chi nhánh</label><select id="branchSel" aria-label="Chọn chi nhánh"><option value="all">Cả chuỗi</option>${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === cur ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
+      if (!me.branches.some(b => String(b.id) === cur)) localStorage.setItem('nv-branch', 'all');
+      $('#branchSel').onchange = e => { localStorage.setItem('nv-branch', e.target.value); routeFn(); };
+    } else bar.innerHTML = `<span class="bb-label">${gi('store')} <b>${esc(me.branches[0]?.name || 'Chưa có chi nhánh')}</b></span>`;
+    document.body.onclick = safe(async e => {
+      const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;
+      if (t.hasAttribute('data-more')) return sh.showModal();
+      if (t.hasAttribute('data-close') && t.closest('.sheet')) return sh.close();
+      if (t.hasAttribute('data-logout')) { sessionStorage.removeItem('me:v1'); await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
+      if (t.hasAttribute('data-pw')) { sh?.open && sh.close(); changePassword(); }
+    });
+    sh?.addEventListener('click', e => { if (e.target.closest('a')) sh.close(); });
+    routeFn = async () => {
+      let id = location.hash.replace(/^#\/?/, '').split('?')[0];
+      if (!ids.has(id)) { if (id) return (location.hash = '#/' + items[0].id); id = items[0].id; }
+      $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
+      const view = $('#view'); view.innerHTML = '<p class="muted">Đang tải…</p>';
+      try { await items.find(i => i.id === id).fn(view); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
+      scrollTo(0, 0);
+    };
+    if (!booted) { booted = true; addEventListener('hashchange', () => { kDate = ''; routeFn(); }); }
+    routeFn();
+  };
+  if (cached?.user) mount(cached);
+  try {
+    const fresh = await api('/api/auth/me');
+    const changed = !cached || JSON.stringify(cached) !== JSON.stringify(fresh);
+    try { sessionStorage.setItem('me:v1', JSON.stringify(fresh)); } catch {}
+    if (!booted || changed) mount(fresh);
+  } catch {
+    sessionStorage.removeItem('me:v1');
+    return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint);
   }
-  addEventListener('hashchange', () => { kDate = ''; route(); }); route();
 }
 
 function changePassword() {
@@ -357,6 +377,7 @@ function changePassword() {
   $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/auth/password', { old_password: $('#a', d).value, new_password: $('#b', d).value }); d.close(); toast('Đã đổi mật khẩu'); });
 }
 function renderAuth(hint) {
+  sessionStorage.removeItem('me:v1');
   document.body.className = 'auth';
   document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">KIỂM KHO CN</div><div class="sub">Kẻng BBQ · kiểm xuất nhập tồn tại từng chi nhánh</div>
     <ul><li>${gi('inbox')} Nhập hàng bằng QR trên bill Kho Tổng</li><li>${gi('clipboard')} Kiểm kho cuối ngày, tự tính xuất dùng</li><li>${gi('alert')} Báo hủy hàng, quản lý duyệt và xử lý</li></ul></section>

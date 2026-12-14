@@ -287,3 +287,15 @@ test('nhân viên chỉ dùng Nhập hàng, Kiểm kho, Hủy hàng', async () =
     assert.equal(typeof (await ld('GET', '/api/stock')).data.rows[0].qty, 'number');
   } finally { s.close(); }
 });
+
+test('chống gửi trùng đồng thời (receipts/scan) và gom dòng trùng SKU trong cùng bill', async () => {
+  const s = await boot(); try {
+    const nv = await s.as('nv1'), qr = mkBill(1, 'XK-RACE-01', [
+      { code: 'BC01', name: 'Ba chỉ bò Mỹ', unit: 'kg', qty: 2, price: 300000 },
+      { code: 'BC01', name: 'Ba chỉ bò Mỹ', unit: 'kg', qty: 3, price: 310000 },
+    ]);
+    const res = await Promise.all([0, 1, 2, 3].map(() => nv('POST', '/api/receipts/scan', { text: qr })));
+    const statuses = res.map(r => r.status).sort((a, b) => a - b);
+    assert.deepEqual(statuses, [200, 409, 409, 409]);
+  } finally { s.close(); }
+});
