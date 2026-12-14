@@ -19,8 +19,8 @@ const grouped_ = (list, row, head) => { let last = null; return list.map(x => { 
 const opts = (list, sel) => list.map(p => `<option value="${p.id ?? p.product_id}" ${String(p.id ?? p.product_id) === String(sel) ? 'selected' : ''}>${p.category ? esc(p.category) + ' · ' : ''}${esc(p.name)} (${esc(p.unit)})</option>`).join('');
 
 // ================= TỔNG QUAN =================
-async function tongQuan(el) {
-  const mgr = me.chain, swrKey = 'kk:ov:' + (localStorage.getItem('nv-branch') || 'all');
+async function tongQuan(el, signal) {
+  const mgr = me.chain, swrKey = 'swr:kk:' + me.user.id + ':' + (localStorage.getItem('nv-branch') || 'all');
   const paint = (d, low) => {
     const card = b => `<div class="card"><h2>${gi('store')} ${esc(b.name)}</h2>
       <ul class="list"><li><div><b>Kiểm kho hôm nay</b></div><span class="badge ${b.check === 'chot' ? 'ok' : 'warn'}">${b.check === 'chot' ? 'Đã chốt' : 'Chưa chốt'}</span></li>
@@ -36,7 +36,7 @@ async function tongQuan(el) {
       <div class="grid2">${d.branches.map(card).join('') || '<div class="card empty">Chưa có chi nhánh nào. Hãy tạo chi nhánh ở KẺNG BBQ TỔNG.</div>'}</div>`;
   };
   try { const cached = JSON.parse(localStorage.getItem(swrKey) || 'null'); if (cached?.d && cached?.low) paint(cached.d, cached.low); } catch {}
-  const [d, low] = await Promise.all([api('/api/overview'), api('/api/low')]);
+  const [d, low] = await Promise.all([api('/api/overview', { signal }), api('/api/low', { signal })]);
   try { localStorage.setItem(swrKey, JSON.stringify({ d, low })); } catch {}
   paint(d, low);
 }
@@ -45,25 +45,28 @@ const lowCard = list => list.length ? `<div class="card" style="border-color:rgb
 const viewOnlyTong = () => me.chain ? '<div class="notice">Tài khoản tổng chỉ xem. Dùng ô "Chi nhánh" phía trên để xem từng chi nhánh hoặc cả chuỗi.</div>' : '';
 
 // ================= NHẬP HÀNG =================
-async function nhapHang(el) {
-  const [from, to] = [addDays(today(), -13), today()], draw = async () => {
-    const list = await api(`/api/receipts?from=${from}&to=${to}`);
+async function nhapHang(el, signal) {
+  const [from, to] = [addDays(today(), -13), today()], draw = async (sig) => {
+    const [list, bills] = await Promise.all([
+      api(`/api/receipts?from=${from}&to=${to}`, { signal: sig }),
+      canWrite() ? api('/api/bills', { signal: sig }).catch(e => { if (e?.name === 'AbortError') throw e; return { waiting: [], pending: [], results: [], error: e.message }; }) : null,
+    ]);
     el.innerHTML = `<div class="page-head"><div><h1>Nhập hàng</h1><div class="upd">Nhận phiếu giao từ Kho Tổng, quét QR hoặc nhập tay. Phiếu 14 ngày gần nhất.</div></div>
       ${canWrite() ? `<div class="row" style="flex:0 0 auto"><button id="qr">${ic('qr')} Quét QR bill</button><button class="primary" id="hand">${ic('plus')} Nhập tay</button></div>` : ''}</div>${viewOnly()}<div id="bills"></div>
       ${list.length ? list.map(r => `<div class="card"><div class="row" style="align-items:center"><div><b>${dow(r.date)} ${dmyFull(r.date)} · ${hm(r.created_at)}</b> <span class="badge ${r.source === 'qr' ? 'ok' : ''}">${r.source === 'qr' ? 'Bill ' + esc(r.code) : 'Nhập tay'}</span>${multi() ? ` <span class="badge">${esc(r.branch)}</span>` : ''}<div class="muted">Người nhập: ${esc(r.by)}${r.note ? ' · ' + esc(r.note) : ''}</div></div>
         ${me.mgr ? `<div style="text-align:right"><b>${vnd(r.items.reduce((s, i) => s + i.value, 0))}</b>${canFix() ? ` <button class="sm" data-re="${r.id}">Sửa</button> <button class="sm danger" data-rx="${r.id}">Xóa</button>` : ''}</div>` : ''}</div>
         <div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Số lượng</th>${me.mgr ? '<th class="num">Giá nhập</th><th class="num">Thành tiền</th>' : ''}</tr></thead><tbody>${r.items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.qty)} ${esc(i.unit)}</td>${me.mgr ? `<td class="num">${vnd(i.price)}</td><td class="num">${vnd(i.value)}</td>` : ''}</tr>`).join('')}</tbody></table></div></div>`).join('') : '<div class="card empty">Chưa có phiếu nhập nào.</div>'}`;
-    $$('[data-re]', el).forEach(b => b.onclick = () => receiptForm(list.find(r => r.id === Number(b.dataset.re)), draw));
+    $$('[data-re]', el).forEach(b => b.onclick = () => receiptForm(list.find(r => r.id === Number(b.dataset.re)), () => draw()));
     $$('[data-rx]', el).forEach(b => b.onclick = safe(async () => { if (await confirmBox('Xóa phiếu nhập này? Tồn kho và xuất dùng sẽ tính lại.')) { await post(`/api/receipts/${b.dataset.rx}/delete`); toast('Đã xóa phiếu'); draw(); } }));
-    $('#hand', el)?.addEventListener('click', () => handForm(draw)); $('#qr', el)?.addEventListener('click', () => scanBox(draw));
-    if (canWrite()) billsBox($('#bills', el), draw).catch(e => toast(e.message, true));
+    $('#hand', el)?.addEventListener('click', () => handForm(() => draw())); $('#qr', el)?.addEventListener('click', () => scanBox(() => draw()));
+    if (canWrite()) billsBox($('#bills', el), () => draw(), bills).catch(e => { if (e?.name !== 'AbortError') toast(e.message, true); });
   };
-  await draw();
+  await draw(signal);
 }
 // Phiếu giao từ Kho Tổng đang chờ nhận / chờ quản lý xác nhận lệch
 const KHO_STATUS = { cho_duyet: 'chờ Kho Tổng duyệt', da_duyet: 'Kho Tổng đã duyệt, bill đã tính lại', tu_choi: 'Kho Tổng từ chối', cn_dong_y: 'chi nhánh đã đồng ý theo phiếu giao' };
-async function billsBox(box, done) {
-  const data = await api('/api/bills');
+async function billsBox(box, done, preloaded = null) {
+  const data = preloaded ?? await api('/api/bills');
   const rows = items => `<div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Phiếu giao</th><th class="num">Thực nhận</th></tr></thead><tbody>${items.map(i => `<tr><td>${esc(i.name)}</td><td class="num">${num(i.ordered ?? i.qty)} ${esc(i.unit)}</td><td class="num">${i.actual === undefined ? '' : i.actual !== i.ordered ? `<b>${num(i.actual)}</b>` : num(i.actual)}</td></tr>`).join('')}</tbody></table></div>`;
   box.innerHTML = (data.error ? `<div class="notice">Chưa lấy được phiếu giao: ${esc(data.error)}</div>` : '')
     + data.waiting.map(b => `<div class="card"><div class="row" style="align-items:center"><div><b>Phiếu giao ${esc(b.code)}</b> <span class="badge">chờ nhận</span><div class="muted">${dmyFull(b.date)} · ${b.items.length} mặt hàng</div></div><div style="flex:0 0 auto"><button class="primary" data-in="${esc(b.code)}">Nhận hàng</button></div></div></div>`).join('')
@@ -133,8 +136,8 @@ async function qrReader() {
 }
 
 // ================= CẦN NHẬP HÀNG =================
-async function canNhap(el) {
-  const list = await api('/api/low'), multiB = new Set(list.map(x => x.branch_id)).size > 1;
+async function canNhap(el, signal) {
+  const list = await api('/api/low', { signal }), multiB = new Set(list.map(x => x.branch_id)).size > 1;
   const sect = (title, icon, note, items) => `<div class="card"><h2>${gi(icon)} ${title} <span class="badge ${items.length ? 'bad' : 'ok'}">${items.length} mặt hàng</span></h2><p class="muted" style="margin-top:-4px">${note}</p>
     ${items.length ? `<div class="table-wrap"><table><thead><tr>${multiB ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th><th class="num">Dự kiến mua</th></tr></thead><tbody>${grouped_(items, x => `<tr>${multiB ? `<td>${esc(x.branch)}</td>` : ''}<td><b>${esc(x.name)}</b> <span class="muted">${esc(x.code)}</span></td><td class="num">${num(x.qty)} ${esc(x.unit)}</td><td class="num">${num(x.min)}</td><td class="num"><input class="q plan" type="number" step="any" min="0" inputmode="decimal" data-p="${x.product_id}" data-v="${x.plan ?? ''}" value="${x.plan ?? ''}" placeholder="Số lượng" ${canWrite() ? '' : 'disabled'} aria-label="Dự kiến mua ${esc(x.name)}"> <span class="muted">${esc(x.unit)}</span></td></tr>`, c => `<tr class="cat"><td colspan="5">${esc(c)}</td></tr>`)}</tbody></table></div>` : '<p class="empty">Không có hàng nào cần nhập.</p>'}</div>`;
   el.innerHTML = `<div class="page-head"><div><h1>Cần nhập hàng</h1><div class="upd">Hàng đang dưới tồn min, chia theo nơi lấy hàng. Điền số lượng dự kiến mua rồi bấm Lưu, không cần điền đủ mọi dòng.</div></div>${list.length ? `<div class="row" style="flex:0 0 auto"><button id="xl">Xuất Excel</button>${canWrite() ? `<button class="primary" id="sv">${ic('save')} Lưu dự kiến mua</button>` : ''}</div>` : ''}</div>${viewOnly()}
@@ -148,8 +151,15 @@ async function canNhap(el) {
 
 // ================= KIỂM KHO =================
 let kDate = '';
-async function kiemKho(el) {
-  const past = me.mgr ? await api('/api/check/history').catch(() => []) : [], d = await api('/api/check' + (kDate ? '?date=' + kDate : '')), done = d.status === 'chot', edit = canWrite() && !done, mgr = me.mgr, vals = new Map(d.lines.map(l => [l.product_id, l.actual]));
+async function kiemKho(el, signal) {
+  if (multi() && (localStorage.getItem('nv-branch') || 'all') === 'all') {
+    el.innerHTML = `<div class="page-head"><div><h1>Kiểm kho cuối ngày</h1></div></div><div class="card empty">Hãy chọn một chi nhánh ở thanh <b>Chi nhánh</b> phía trên để xem phiếu kiểm kho.</div>`;
+    return;
+  }
+  const [past, d] = await Promise.all([
+    me.mgr ? api('/api/check/history', { signal }).catch(e => { if (e?.name === 'AbortError') throw e; return []; }) : [],
+    api('/api/check' + (kDate ? '?date=' + kDate : ''), { signal }),
+  ]), done = d.status === 'chot', edit = canWrite() && !done, mgr = me.mgr, vals = new Map(d.lines.map(l => [l.product_id, l.actual]));
   const counted = () => [...vals.values()].filter(v => v !== null && v !== '').length;
   el.innerHTML = `<div class="page-head"><div><h1>Kiểm kho cuối ngày</h1><div class="upd">${dow(d.date)} ${dmyFull(d.date)} · ${done ? `đã chốt lúc ${hm(d.closed_at)} bởi ${esc(d.closed_by)}` : 'đếm số thực tế từng mặt hàng, hết hàng thì nhập 0. Nhiều người cùng đếm được: bấm Lưu nháp thì người khác thấy'}</div></div>
     <div class="row" style="flex:0 0 auto">${past.length ? `<select id="kd" aria-label="Chọn ngày kiểm"><option value="">Hôm nay</option>${[...new Set(past.map(x => x.date))].filter(x => x !== today()).map(x => `<option value="${x}" ${x === kDate ? 'selected' : ''}>${dow(x)} ${dmyFull(x)}</option>`).join('')}</select>` : ''}${done && canWrite() && mgr && d.date === past[0]?.date ? `<button id="reopen">${ic('undo')} Mở lại phiếu</button>` : ''}${edit ? `<button id="save">Lưu nháp</button><button class="primary" id="close">${ic('checkc')} Chốt kiểm kho</button>` : ''}${done && mgr ? `<button id="xl">Xuất Excel</button>` : ''}</div></div>${viewOnly()}
@@ -193,8 +203,8 @@ async function kiemKho(el) {
 }
 
 // ================= TỒN KHO =================
-async function tonKho(el) {
-  const d = await api('/api/stock'), mgr = me.mgr, grouped = multi();
+async function tonKho(el, signal) {
+  const d = await api('/api/stock', { signal }), mgr = me.mgr, grouped = multi();
   el.innerHTML = `<div class="page-head"><div><h1>Tồn kho</h1><div class="upd">${mgr ? 'Trị giá tính bằng giá nhập (giá bán của Kho Tổng trên bill hoặc nhập tay)' : 'Số lượng tồn theo sổ sách'}</div></div>${mgr ? '<div class="row" style="flex:0 0 auto"><a href="#/ton-dau" class="badge accent" style="align-self:center;padding:10px 14px">Nhập tồn đầu kỳ</a><a href="#/lich-su" style="align-self:center">Lịch sử sửa</a><button id="xl">Xuất Excel</button></div>' : ''}</div>
     ${mgr ? `<div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Tổng trị giá tồn kho</span></div><div class="big">${vnd(d.total_value)}</div><div class="muted">${d.rows.length} dòng hàng</div></div></div>
       ${d.by_branch.length > 1 ? `<div class="card"><h2>${gi('store')} Theo chi nhánh</h2><div class="table-wrap"><table><thead><tr><th>Chi nhánh</th><th class="num">Số mặt hàng</th><th class="num">Trị giá tồn</th></tr></thead><tbody>${d.by_branch.map(b => `<tr><td><b>${esc(b.name)}</b></td><td class="num">${b.items}</td><td class="num">${vnd(b.value)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}` : ''}
@@ -209,8 +219,12 @@ async function tonKho(el) {
 
 // ================= TỒN ĐẦU KỲ =================
 const loadXlsx = () => window.XLSX ? Promise.resolve() : new Promise((ok, fail) => { const s = document.createElement('script'); s.src = '/vendor/xlsx.mini.min.js'; s.onload = ok; s.onerror = () => { s.remove(); fail(new Error('Không tải được bộ đọc Excel')); }; document.head.append(s); });
-async function tonDau(el) {
-  const d = await api('/api/opening'), edit = canWrite();
+async function tonDau(el, signal) {
+  if (multi() && (localStorage.getItem('nv-branch') || 'all') === 'all') {
+    el.innerHTML = `<div class="page-head"><div><h1>Tồn đầu kỳ</h1></div></div><div class="card empty">Hãy chọn một chi nhánh ở thanh <b>Chi nhánh</b> phía trên để xem tồn đầu kỳ.</div>`;
+    return;
+  }
+  const d = await api('/api/opening', { signal }), edit = canWrite();
   const inp = (r, k, v, ph, label) => `<input class="q plan" type="number" min="0" step="${k === 'p' ? 1 : 'any'}" inputmode="decimal" data-k="${k}" data-v="${v}" value="${v}" placeholder="${ph}" ${edit ? '' : 'disabled'} aria-label="${label} ${esc(r.name)}">`;
   el.innerHTML = `<div class="page-head"><div><h1>Tồn đầu kỳ</h1><div class="upd">Số hàng đang có khi chi nhánh bắt đầu dùng web. Điền dòng nào lưu dòng đó, giá vốn để trống thì lấy giá Kho Tổng.</div></div>
       <div class="row wrap" style="flex:0 0 auto"><a href="#/ton-kho" style="align-self:center">← Tồn kho</a><button id="xl">Xuất Excel</button>${edit ? `<button id="im">Nhập Excel</button><input type="file" id="file" accept=".xlsx,.xls,.csv" hidden><button class="primary" id="sv">${ic('save')} Lưu tồn đầu kỳ</button>` : ''}</div></div>${viewOnly()}
@@ -237,17 +251,17 @@ async function tonDau(el) {
   });
 }
 
-async function lichSu(el) {
-  const list = await api('/api/audit');
+async function lichSu(el, signal) {
+  const list = await api('/api/audit', { signal });
   el.innerHTML = `<div class="page-head"><div><h1>Lịch sử sửa</h1><div class="upd">200 lần sửa gần nhất của quản lý và leader</div></div><a href="#/ton-kho">← Tồn kho</a></div>
     ${list.length ? list.map(x => `<div class="card"><b>${esc(x.what)}</b><div class="muted">${new Date(x.at).toLocaleString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })} · ${esc(x.by)}${multi() ? ' · ' + esc(x.branch) : ''}</div><p style="margin:8px 0 0">Trước: ${esc(x.before || '(trống)')}<br>Sau: ${esc(x.after || '(đã xóa)')}</p></div>`).join('') : '<div class="card empty">Chưa có lần sửa nào.</div>'}`;
 }
 
 // ================= XUẤT DÙNG =================
 let uRange = '7', uFrom = '', uTo = '';
-async function xuatDung(el) {
+async function xuatDung(el, signal) {
   const t = today(), [from, to] = uRange === 'thang' ? [t.slice(0, 7) + '-01', t] : uRange === 'homqua' ? [addDays(t, -1), addDays(t, -1)] : uRange === 'tuy' ? [uFrom || addDays(t, -6), uTo || t] : [addDays(t, -(Number(uRange) - 1)), t];
-  const d = await api(`/api/report/usage?from=${from}&to=${to}`), grouped = multi(), byProd = new Map();
+  const d = await api(`/api/report/usage?from=${from}&to=${to}`, { signal }), grouped = multi(), byProd = new Map();
   for (const r of d.rows) { const o = byProd.get(r.product_id) || { name: r.name, unit: r.unit, used: 0, value: 0 }; o.used += r.used; o.value += r.value; byProd.set(r.product_id, o); }
   const days = [...new Set(d.days.map(x => x.date))].map(date => ({ date, value: d.days.filter(x => x.date === date).reduce((s, x) => s + x.value, 0) }));
   const wasteV = d.waste.reduce((s, w) => s + w.value, 0), max = Math.max(1, ...days.map(x => x.value));
@@ -266,8 +280,8 @@ async function xuatDung(el) {
 }
 
 // ================= HỦY HÀNG =================
-async function huyHang(el) {
-  const list = await api('/api/waste');
+async function huyHang(el, signal) {
+  const list = await api('/api/waste', { signal });
   el.innerHTML = `<div class="page-head"><div><h1>Báo hủy hàng</h1><div class="upd">Nhân viên báo hủy kèm lý do, quản lý và leader duyệt rồi chọn phương án xử lý</div></div>${canWrite() ? `<button class="primary" id="add">${ic('plus')} Báo hủy hàng</button>` : ''}</div>${viewOnly()}
     ${list.length ? list.map(w => `<div class="card"><div class="row" style="align-items:center"><div><b>${esc(w.product)}</b> · ${num(w.qty)} ${esc(w.unit)} <span class="badge ${WST[w.status][1]}">${WST[w.status][0]}</span>${multi() ? ` <span class="badge">${esc(w.branch)}</span>` : ''}
       <div class="muted">${dmyFull(w.created_at.slice(0, 10))} ${hm(w.created_at)} · ${esc(w.by)}${me.mgr ? ` · giá trị ${vnd(w.value)}` : ''}</div></div>${canFix() ? `<div style="flex:0 0 auto">${w.status === 'cho' ? `<button class="primary" data-d="${w.id}">Xử lý</button> ` : ''}<button class="sm" data-we="${w.id}">Sửa</button> <button class="sm danger" data-wx="${w.id}">Xóa</button></div>` : ''}</div>
@@ -289,8 +303,8 @@ async function huyHang(el) {
 }
 
 // ================= SẢN PHẨM =================
-async function sanPham(el) {
-  const [list, cats] = await Promise.all([api('/api/products'), api('/api/categories')]), edit = canWrite() && me.mgr, hasMin = list.some(p => p.min !== undefined); // tồn min chỉ hiện khi xem một chi nhánh
+async function sanPham(el, signal) {
+  const [list, cats] = await Promise.all([api('/api/products', { signal }), api('/api/categories', { signal })]), edit = canWrite() && me.mgr, hasMin = list.some(p => p.min !== undefined); // tồn min chỉ hiện khi xem một chi nhánh
   el.innerHTML = `<div class="page-head"><div><h1>Sản phẩm</h1><div class="upd">Hàng đồng bộ từ Kho Tổng (chỉ đọc) và hàng chi nhánh tự thêm</div></div>${edit ? `<div class="row" style="flex:0 0 auto"><button id="addc">${ic('plus')} Thêm phân loại</button><button class="primary" id="add">${ic('plus')} Thêm hàng chi nhánh</button></div>` : ''}</div>${viewOnly()}
     ${edit && cats.some(c => c.own) ? `<div class="card"><h2>${gi('tag')} Phân loại chi nhánh tự thêm</h2><p style="margin:0">${cats.filter(c => c.own).map(c => `<span class="badge" style="margin:2px">${esc(c.name)} · ${c.own_products} hàng <button class="sm" data-cat="${esc(c.name)}">+ Thêm hàng</button> ${c.own_products ? '' : `<button class="sm danger" data-dc="${esc(c.name)}" aria-label="Xóa phân loại ${esc(c.name)}">${ic('x')}</button>`}</span>`).join('')}</p></div>` : ''}
     <div class="card"><div class="table-wrap"><table><thead><tr><th>Mã</th><th>Tên</th><th>Đơn vị</th>${me.mgr ? '<th class="num">Giá Kho Tổng / mặc định</th>' : ''}${hasMin ? '<th class="num">Tồn min</th>' : ''}<th>Nguồn</th><th></th></tr></thead><tbody>${grouped_(list, p => `<tr><td>${esc(p.code)}</td><td><b>${esc(p.name)}</b>${p.market ? ' <span class="badge warn">Giá chợ</span>' : ''}</td><td>${esc(p.unit)}</td>${me.mgr ? `<td class="num">${vnd(p.price)}${p.branch_price ? ' <span class="badge warn">riêng</span>' : ''}${edit && !p.own ? ` <button class="sm" data-bp="${p.id}" aria-label="Sửa giá mặc định ${esc(p.name)}">${ic('pencil')}</button>` : ''}</td>` : ''}${hasMin ? `<td class="num">${p.min ? num(p.min) : '—'} ${edit ? `<button class="sm" data-mn="${p.id}" aria-label="Sửa tồn min">${ic('pencil')}</button>` : ''}</td>` : ''}
@@ -320,16 +334,22 @@ async function sanPham(el) {
 const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQuan, mgr: true }, { id: 'nhap-hang', label: 'Nhập hàng', icon: 'inbox', fn: nhapHang }, { id: 'can-nhap', label: 'Cần nhập hàng', short: 'Cần nhập', icon: 'truck', fn: canNhap, mgr: true }, { id: 'kiem-kho', label: 'Kiểm kho', icon: 'clipboard', fn: kiemKho },
   { id: 'huy-hang', label: 'Hủy hàng', icon: 'alert', fn: huyHang }, { id: 'ton-kho', label: 'Tồn kho', icon: 'box', fn: tonKho, mgr: true }, { id: 'xuat-dung', label: 'Xuất dùng', icon: 'table', fn: xuatDung, mgr: true }, { id: 'san-pham', label: 'Sản phẩm', icon: 'tag', fn: sanPham, mgr: true }, { id: 'ton-dau', label: 'Tồn đầu kỳ', icon: 'box', fn: tonDau, mgr: true, hidden: true }, { id: 'lich-su', label: 'Lịch sử sửa', icon: 'table', fn: lichSu, mgr: true, hidden: true }];
 
+const clearCache = () => {
+  try { sessionStorage.removeItem('me:v1'); } catch {}
+  try { Object.keys(localStorage).filter(k => k.startsWith('swr:') || k.startsWith('kk:ov:')).forEach(k => localStorage.removeItem(k)); } catch {}
+};
+const authSig = d => d ? JSON.stringify({ u: d.user, c: d.chain, m: d.mgr, d: d.demo, b: d.branches }) : '';
+
 async function boot() {
   let cached = null;
   try { cached = JSON.parse(sessionStorage.getItem('me:v1') || 'null'); } catch {}
-  let booted = false, routeFn = null;
+  let booted = false, routeFn = null, routeSeq = 0, routeAc = null;
   const mount = data => {
     Object.assign(me, { user: data.user, chain: data.chain, mgr: data.mgr, demo: data.demo, branches: data.branches });
     const items = ITEMS.filter(i => !i.mgr || me.mgr), ids = new Set(items.map(i => i.id)), tabs = items.slice(0, 4), menu = items.filter(i => !i.hidden), noMore = menu.length <= 4, roleLabel = me.chain ? 'TỔNG' : ROLE[me.user.role];
     const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
     const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
-    const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, "").trim()))}</span><div><b>${esc(me.user.name)}</b>${roleLabel}</div>`;
+    const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, "").trim()))}</span><div><b>${esc(me.user.name)}</b><small style="display:block;opacity:.8">${roleLabel}</small></div>`;
     document.body.className = 'has-side';
     document.body.innerHTML = `<aside class="side">${brand}<nav aria-label="Menu chính">${menu.map(link).join('')}</nav><div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
       <header class="topbar">${brand}${noMore ? `<button class="icon-btn" style="margin-left:auto" data-pw aria-label="Đổi mật khẩu">${ic('key')}</button>` : ''}<button class="icon-btn" style="margin-left:${noMore ? '8px' : 'auto'}" data-logout aria-label="Đăng xuất">${ic('x')}</button></header><div id="branchBar" class="branch-bar"></div><main id="view" aria-live="polite"></main>
@@ -345,17 +365,21 @@ async function boot() {
       const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;
       if (t.hasAttribute('data-more')) return sh.showModal();
       if (t.hasAttribute('data-close') && t.closest('.sheet')) return sh.close();
-      if (t.hasAttribute('data-logout')) { sessionStorage.removeItem('me:v1'); await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
+      if (t.hasAttribute('data-logout')) { clearCache(); await post('/api/auth/logout'); location.hash = ''; location.reload(); return; }
       if (t.hasAttribute('data-pw')) { sh?.open && sh.close(); changePassword(); }
     });
     sh?.addEventListener('click', e => { if (e.target.closest('a')) sh.close(); });
     routeFn = async () => {
       let id = location.hash.replace(/^#\/?/, '').split('?')[0];
       if (!ids.has(id)) { if (id) return (location.hash = '#/' + items[0].id); id = items[0].id; }
+      const seq = ++routeSeq;
+      routeAc?.abort();
+      routeAc = new AbortController();
       $$('[data-id]').forEach(a => a.classList.toggle('on', a.dataset.id === id));
       const view = $('#view'); view.innerHTML = '<p class="muted">Đang tải…</p>';
-      try { await items.find(i => i.id === id).fn(view); } catch (e) { view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
-      scrollTo(0, 0);
+      try { await items.find(i => i.id === id).fn(view, routeAc.signal); }
+      catch (e) { if (seq !== routeSeq || e?.name === 'AbortError') return; view.innerHTML = `<div class="card empty">${esc(e.message)}</div>`; }
+      if (seq === routeSeq) scrollTo(0, 0);
     };
     if (!booted) { booted = true; addEventListener('hashchange', () => { kDate = ''; routeFn(); }); }
     routeFn();
@@ -363,12 +387,15 @@ async function boot() {
   if (cached?.user) mount(cached);
   try {
     const fresh = await api('/api/auth/me');
-    const changed = !cached || JSON.stringify(cached) !== JSON.stringify(fresh);
+    const changed = !cached || authSig(cached) !== authSig(fresh);
     try { sessionStorage.setItem('me:v1', JSON.stringify(fresh)); } catch {}
     if (!booted || changed) mount(fresh);
-  } catch {
-    sessionStorage.removeItem('me:v1');
-    return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint);
+  } catch (e) {
+    if (e?.status === 401 || !booted) {
+      clearCache();
+      return renderAuth((await api('/api/auth/hint').catch(() => ({}))).hint);
+    }
+    toast(e?.message || 'Mất kết nối tạm thời', true);
   }
 }
 
@@ -377,7 +404,7 @@ function changePassword() {
   $('#f', d).onsubmit = safe(async e => { e.preventDefault(); await post('/api/auth/password', { old_password: $('#a', d).value, new_password: $('#b', d).value }); d.close(); toast('Đã đổi mật khẩu'); });
 }
 function renderAuth(hint) {
-  sessionStorage.removeItem('me:v1');
+  clearCache();
   document.body.className = 'auth';
   document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">KIỂM KHO CN</div><div class="sub">Kẻng BBQ · kiểm xuất nhập tồn tại từng chi nhánh</div>
     <ul><li>${gi('inbox')} Nhập hàng bằng QR trên bill Kho Tổng</li><li>${gi('clipboard')} Kiểm kho cuối ngày, tự tính xuất dùng</li><li>${gi('alert')} Báo hủy hàng, quản lý duyệt và xử lý</li></ul></section>

@@ -350,20 +350,30 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   async function resolveProducts(b, lines) {
     const codes = [...new Set(lines.map(l => l.code))];
     if (!codes.length) return new Map();
-    const existing = await q('select id, code, branch_id from kk_products where active = 1 and code = any(?::text[]) and (branch_id is null or branch_id = ?) order by branch_id is null desc', codes, b);
-    const byCode = new Map();
-    for (const p of existing) if (!byCode.has(p.code)) byCode.set(p.code, p.id);
-    const missing = [];
-    const seenMiss = new Set();
+    const existing = await q('select id, code, branch_id, active from kk_products where code = any(?::text[]) and (branch_id is null or branch_id = ?) order by active desc, branch_id is null desc', codes, b);
+    const byCode = new Map(), inactiveIds = [];
+    for (const p of existing) {
+      if (!byCode.has(p.code)) {
+        byCode.set(p.code, p.id);
+        if (!p.active) inactiveIds.push(p.id);
+      }
+    }
+    const missing = [], seenMiss = new Set();
     for (const l of lines) if (!byCode.has(l.code) && !seenMiss.has(l.code)) { seenMiss.add(l.code); missing.push(l); }
     if (missing.length) {
       await run(`insert into kk_products (branch_id, code, name, unit, price, source)
         select null, u.c, u.n, u.u, u.pr, 'tong' from unnest(?::text[], ?::text[], ?::text[], ?::bigint[]) as u(c, n, u, pr)
         on conflict do nothing`,
         missing.map(l => l.code), missing.map(l => l.name || l.code), missing.map(l => l.unit || ''), missing.map(l => l.price || 0));
-      const added = await q('select id, code from kk_products where active = 1 and code = any(?::text[]) and (branch_id is null or branch_id = ?) order by branch_id is null desc', missing.map(l => l.code), b);
-      for (const p of added) if (!byCode.has(p.code)) byCode.set(p.code, p.id);
+      const added = await q('select id, code, active from kk_products where code = any(?::text[]) and (branch_id is null or branch_id = ?) order by active desc, branch_id is null desc', missing.map(l => l.code), b);
+      for (const p of added) {
+        if (!byCode.has(p.code)) {
+          byCode.set(p.code, p.id);
+          if (!p.active) inactiveIds.push(p.id);
+        }
+      }
     }
+    if (inactiveIds.length) await run('update kk_products set active = 1 where id = any(?::int[])', [...new Set(inactiveIds)]);
     return byCode;
   }
   const stockIn = async (b, user, code, lines, note = '') => {
@@ -547,36 +557,103 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   });
   R('POST', '/api/opening', async ({ user, body }) => { // lưu từng phần: chỉ gửi dòng đã đổi; để trống số lượng là bỏ dòng đó
     const b = await mine(user), items = Array.isArray(body.items) ? body.items : []; if (items.length > 1000) throw bad('Quá nhiều dòng');
+    if (!items.length) return { ok: true, saved: 0, cleared: 0 };
     const blank = v => v === '' || v === null || v === undefined;
-    return await tx(async () => { let saved = 0, cleared = 0; const closed = await hasClosed(b);
-      for (const i of items) {
-        const pid = int(i.product_id, 'hàng', { min: 1 }), p = await visible(b, pid); if (!p) throw bad('Có mặt hàng không tồn tại', 404);
-        const s = await q1('select * from kk_stock where branch_id = ? and product_id = ?', b, pid), o = await q1('select * from kk_opening where branch_id = ? and product_id = ?', b, pid);
+    const dedup = new Map();
+    for (const i of items) dedup.set(int(i.product_id, 'hàng', { min: 1 }), i);
+    const pids = [...dedup.keys()], hasBlank = [...dedup.values()].some(i => blank(i.qty));
+    return await tx(async () => {
+      const [closed, prods, stocks, openings, bprices, closes, wasteWait, nextRecs] = await Promise.all([
+        hasClosed(b),
+        q('select * from kk_products where id = any(?::int[]) and active = 1 and (branch_id is null or branch_id = ?)', pids, b),
+        q('select * from kk_stock where branch_id = ? and product_id = any(?::int[])', b, pids),
+        q('select * from kk_opening where branch_id = ? and product_id = any(?::int[])', b, pids),
+        q('select product_id, price from kk_branch_price where branch_id = ? and product_id = any(?::int[])', b, pids),
+        q('select distinct on (c.product_id) c.*, k.closed_at from kk_closes c join kk_checks k on k.id = c.check_id where c.branch_id = ? and c.product_id = any(?::int[]) order by c.product_id, k.closed_at', b, pids),
+        hasBlank ? q("select distinct product_id from kk_waste where branch_id = ? and product_id = any(?::int[]) and status = 'cho'", b, pids) : Promise.resolve([]),
+        q("select i.product_id, min(r.created_at) t from kk_receipts r join kk_receipt_items i on i.receipt_id = r.id where r.branch_id = ? and i.product_id = any(?::int[]) and r.created_at > '' group by i.product_id", b, pids),
+      ]);
+      const prodMap = new Map(prods.map(p => [p.id, p]));
+      const stockMap = new Map(stocks.map(s => [s.product_id, s]));
+      const openMap = new Map(openings.map(o => [o.product_id, o]));
+      const bpMap = new Map(bprices.map(bp => [bp.product_id, bp.price]));
+      const closeMap = new Map(closes.map(c => [c.product_id, c]));
+      const wasteSet = new Set(wasteWait.map(w => w.product_id));
+      const nextMap = new Map(nextRecs.map(r => [r.product_id, r.t]));
+      const clearIds = [], zeroStockIds = [], delStockIds = [], openUp = [], closeUp = [], repriceClose = [], repriceStock = [], stockUp = [], audits = [];
+      for (const [pid, i] of dedup) {
+        const p = prodMap.get(pid); if (!p) throw bad('Có mặt hàng không tồn tại', 404);
+        const s = stockMap.get(pid), o = openMap.get(pid);
         if (blank(i.qty)) {
           if (!blank(i.price)) throw bad(`${p.name}: có giá vốn nhưng chưa nhập số lượng`);
           if (closed) throw bad(`${p.name}: đã chốt kiểm kho nên không bỏ dòng được. Đầu kỳ không có hàng thì nhập 0.`, 409);
-          await run('delete from kk_opening where branch_id = ? and product_id = ?', b, pid);
-          if (s) { await run('update kk_stock set open_qty = 0 where branch_id = ? and product_id = ?', b, pid);
-            if (!s.in_qty && !s.huy_qty && !await q1("select 1 from kk_waste where branch_id = ? and product_id = ? and status = 'cho'", b, pid)) await run('delete from kk_stock where branch_id = ? and product_id = ?', b, pid); }
-          cleared++; continue;
+          clearIds.push(pid);
+          if (s) {
+            if (!s.in_qty && !s.huy_qty && !wasteSet.has(pid)) delStockIds.push(pid);
+            else zeroStockIds.push(pid);
+          }
+          continue;
         }
-        const n = qty(i.qty, `số lượng ${p.name}`, { min: 0 }), price = blank(i.price) ? 0 : money(i.price), first = await firstClose(b, pid);
-        await run('insert into kk_opening (branch_id, product_id, qty, price, user_id, updated_at) values (?,?,?,?,?,?) on conflict(branch_id, product_id) do update set qty = excluded.qty, price = excluded.price, user_id = excluded.user_id, updated_at = excluded.updated_at', b, pid, n, price, user.id, now().toISOString());
-        const def = (await q1('select price from kk_branch_price where branch_id = ? and product_id = ?', b, pid))?.price ?? p.price;
+        const n = qty(i.qty, `số lượng ${p.name}`, { min: 0 }), price = blank(i.price) ? 0 : money(i.price), first = closeMap.get(pid);
+        openUp.push({ pid, n, price });
+        const def = bpMap.get(pid) ?? p.price;
         if (first) { // đã qua lần chốt đầu: sửa lần chốt đó, tồn hiện tại không đổi
-          await run('update kk_closes set open_qty = ?, used_qty = ? where check_id = ? and product_id = ?', n, r3(first.used_qty + n - first.open_qty), first.check_id, pid);
-          if (price) await reprice(b, pid, '', first.price, price);
-          await audit(b, user, `Sửa tồn đầu kỳ: ${p.name}`, `${first.open_qty} ${p.unit}, giá ${first.price}`, `${n} ${p.unit}, giá ${price || first.price}`);
+          closeUp.push({ cid: first.check_id, pid, n, used: r3(first.used_qty + n - first.open_qty) });
+          if (price && first.price !== price) {
+            const nx = nextMap.get(pid) || null;
+            repriceClose.push({ pid, from: first.price, to: price, nx: nx || '9999' });
+            if (!nx) repriceStock.push({ pid, from: first.price, to: price });
+          }
+          audits.push({ what: `Sửa tồn đầu kỳ: ${p.name}`, before: `${first.open_qty} ${p.unit}, giá ${first.price}`, after: `${n} ${p.unit}, giá ${price || first.price}` });
         } else {
           const np = price || (s?.in_qty ? s.price : def) || 0; // giá trống: giữ giá đã nhập hàng, chưa có thì giá mặc định
-          if (s) await run('update kk_stock set open_qty = ?, price = ? where branch_id = ? and product_id = ?', n, np, b, pid);
-          else await run('insert into kk_stock (branch_id, product_id, open_qty, price) values (?,?,?,?)', b, pid, n, np);
-          await stockOk(b, pid);
-          if (o) await audit(b, user, `Sửa tồn đầu kỳ: ${p.name}`, `${o.qty} ${p.unit}`, `${n} ${p.unit}`);
+          if (avail({ open_qty: n, in_qty: s?.in_qty || 0, huy_qty: s?.huy_qty || 0 }) < 0) throw bad('Sửa như vậy thì tồn kho bị âm (đã có hàng hủy lấy từ số này)', 409);
+          stockUp.push({ pid, n, np });
+          if (o) audits.push({ what: `Sửa tồn đầu kỳ: ${p.name}`, before: `${o.qty} ${p.unit}`, after: `${n} ${p.unit}` });
         }
-        saved++;
       }
-      return { ok: true, saved, cleared }; });
+      const ts = now().toISOString();
+      if (clearIds.length) await run('delete from kk_opening where branch_id = ? and product_id = any(?::int[])', b, clearIds);
+      if (zeroStockIds.length) await run('update kk_stock set open_qty = 0 where branch_id = ? and product_id = any(?::int[])', b, zeroStockIds);
+      if (delStockIds.length) await run('delete from kk_stock where branch_id = ? and product_id = any(?::int[])', b, delStockIds);
+      if (openUp.length) {
+        await run(`insert into kk_opening (branch_id, product_id, qty, price, user_id, updated_at)
+          select ?, u.pid, u.q, u.pr, ?, ? from unnest(?::int[], ?::double precision[], ?::bigint[]) as u(pid, q, pr)
+          on conflict(branch_id, product_id) do update set qty = excluded.qty, price = excluded.price, user_id = excluded.user_id, updated_at = excluded.updated_at`,
+          b, user.id, ts, openUp.map(x => x.pid), openUp.map(x => x.n), openUp.map(x => x.price));
+      }
+      if (closeUp.length) {
+        await run(`update kk_closes c set open_qty = u.q, used_qty = u.u
+          from unnest(?::int[], ?::int[], ?::double precision[], ?::double precision[]) as u(cid, pid, q, u)
+          where c.check_id = u.cid and c.product_id = u.pid`,
+          closeUp.map(x => x.cid), closeUp.map(x => x.pid), closeUp.map(x => x.n), closeUp.map(x => x.used));
+      }
+      if (repriceClose.length) {
+        await run(`update kk_closes c set price = u.to_p
+          from unnest(?::int[], ?::bigint[], ?::bigint[], ?::text[]) as u(pid, from_p, to_p, nx)
+          join kk_checks k on k.branch_id = ? and k.closed_at >= '' and k.closed_at < u.nx
+          where c.branch_id = ? and c.check_id = k.id and c.product_id = u.pid and c.price = u.from_p`,
+          repriceClose.map(x => x.pid), repriceClose.map(x => x.from), repriceClose.map(x => x.to), repriceClose.map(x => x.nx), b, b);
+      }
+      if (repriceStock.length) {
+        await run(`update kk_stock s set price = u.to_p
+          from unnest(?::int[], ?::bigint[], ?::bigint[]) as u(pid, from_p, to_p)
+          where s.branch_id = ? and s.product_id = u.pid and s.price = u.from_p`,
+          repriceStock.map(x => x.pid), repriceStock.map(x => x.from), repriceStock.map(x => x.to), b);
+      }
+      if (stockUp.length) {
+        await run(`insert into kk_stock (branch_id, product_id, open_qty, price)
+          select ?, u.pid, u.q, u.pr from unnest(?::int[], ?::double precision[], ?::bigint[]) as u(pid, q, pr)
+          on conflict(branch_id, product_id) do update set open_qty = excluded.open_qty, price = excluded.price`,
+          b, stockUp.map(x => x.pid), stockUp.map(x => x.n), stockUp.map(x => x.np));
+      }
+      if (audits.length) {
+        await run(`insert into kk_audit (branch_id, user_id, at, what, before_text, after_text)
+          select ?, ?, ?, u.w, u.b, u.a from unnest(?::text[], ?::text[], ?::text[]) as u(w, b, a)`,
+          b, user.id, ts, audits.map(x => x.what), audits.map(x => x.before), audits.map(x => x.after));
+      }
+      return { ok: true, saved: openUp.length, cleared: clearIds.length };
+    });
   });
 
   // kiểm kho cuối ngày
@@ -784,8 +861,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
         const route = exact ? { r: exact, m: { groups: {} } } : paramRoutes.map(r => r.method === M && { r, m: r.re.exec(P) }).find(x => x && x.m);
         if (!route) throw bad('Không tìm thấy', 404);
         let body = {};
-        if (M === 'POST') { body = await readBody(request); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
-        const req = { headers: Object.fromEntries(request.headers) }, user = await userFrom(req);
+        if (M === 'POST') { const maxBody = ['/api/opening', '/api/plan', '/api/check/save'].includes(P) ? 1_000_000 : 100e3; body = await readBody(request, maxBody); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
+        const req = { headers: Object.fromEntries(request.headers) }, user = route.r.open ? null : await userFrom(req);
         if (!route.r.open && !user) throw bad('Vui lòng đăng nhập', 401);
         const hdr = new Headers(), res = { setHeader: (k, v) => hdr.append(k, v) };
         const out = await route.r.fn({ req, user, body, query: Object.fromEntries(url.searchParams), params: route.m.groups || {} }, res);

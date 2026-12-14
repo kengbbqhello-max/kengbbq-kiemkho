@@ -1,0 +1,144 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCloudApp } from './cloud-env.js';
+import { seedDemo } from '../src/cloud/demo-data.js';
+
+const SEC = 'sec';
+const today = new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
+
+async function boot(opts = {}) {
+  const { server, db, pg, app, rawDb } = await createCloudApp({ seed: seedDemo, syncSecret: SEC, ...opts });
+  await new Promise(r => server.listen(0, r));
+  const base = `http://localhost:${server.address().port}`;
+  const as = async u => {
+    const r0 = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: 'demo1234' }) });
+    const cookie = r0.headers.get('set-cookie').split(';')[0];
+    return async (method, p, body, headers = {}) => {
+      const res = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json', cookie, ...headers }, body: body ? JSON.stringify(body) : undefined });
+      return { status: res.status, data: await res.json().catch(() => ({})) };
+    };
+  };
+  return { base, as, pg, app, rawDb, close: () => { server.closeAllConnections(); server.close(); db.close(); } };
+}
+
+test('P1-8 resolveProducts: tự kích hoạt lại sản phẩm active = 0 khi nhận phiếu Kho Tổng', async () => {
+  const fetchFn = async url => {
+    if (String(url).includes('/internal/bills')) {
+      return {
+        ok: true,
+        json: async () => ({
+          bills: [{
+            code: 'DH-INACT-1', date: today, status: 'SHIPPED',
+            items: [{ code: 'OLD01', name: 'Hàng từng ẩn', unit: 'kg', qty: 6, price: 120000 }],
+          }],
+        }),
+      };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  const s = await boot({ khoUrl: 'http://kho', fetchFn });
+  try {
+    await s.app.withDb(s.rawDb, async () => {
+      await s.app.tools.run("insert into kk_products (branch_id, code, name, unit, price, source, active) values (null, 'OLD01', 'Hàng từng ẩn', 'kg', 100000, 'tong', 0)");
+    });
+    const ql1 = await s.as('ql1');
+    const r = await ql1('POST', '/api/bills/receive', { code: 'DH-INACT-1', items: [{ code: 'OLD01', actual: 6 }] });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.received, true);
+    const st = (await ql1('GET', '/api/stock')).data.rows.find(x => x.code === 'OLD01');
+    assert.ok(st, 'sản phẩm phải có trong tồn kho và đã được active = 1');
+    assert.equal(st.qty, 6);
+    assert.equal(st.price, 120000);
+  } finally { s.close(); }
+});
+
+test('Batch POST /api/opening: 50 SP + dedup + clear + 409 âm kho + reprice sau chốt', async () => {
+  const s = await boot();
+  try {
+    const pids = [];
+    await s.app.withDb(s.rawDb, async () => {
+      // Dọn các phiếu chốt mẫu của CN1 để test được cả giai đoạn trước chốt (clear) lẫn sau chốt (reprice)
+      await s.app.tools.run('delete from kk_closes where branch_id = 1');
+      await s.app.tools.run('delete from kk_check_lines where check_id in (select id from kk_checks where branch_id = 1)');
+      await s.app.tools.run('delete from kk_checks where branch_id = 1');
+      for (let i = 1; i <= 50; i++) {
+        const res = await s.app.tools.run(
+          "insert into kk_products (branch_id, code, name, unit, price, source, active) values (null, ?, ?, 'kg', ?, 'tong', 1)",
+          `BK${String(i).padStart(2, '0')}`, `Hàng batch ${i}`, 10000 * i
+        );
+        pids.push(Number(res.lastInsertRowid));
+      }
+    });
+    const ql1 = await s.as('ql1');
+    const items = pids.map((pid, idx) => ({ product_id: pid, qty: idx + 1, price: 20000 + idx * 100 }));
+    // Thêm dòng trùng product_id cuối cùng (dòng sau thắng)
+    items.push({ product_id: pids[0], qty: 99, price: 55000 });
+    const r1 = await ql1('POST', '/api/opening', { items });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.data.saved, 50);
+    assert.equal(r1.data.cleared, 0);
+
+    let st = (await ql1('GET', '/api/stock')).data.rows;
+    const p0 = st.find(x => x.product_id === pids[0]);
+    assert.equal(p0.qty, 99);
+    assert.equal(p0.price, 55000);
+
+    // Xóa 2 dòng trước khi chốt
+    const r2 = await ql1('POST', '/api/opening', { items: [{ product_id: pids[48], qty: '' }, { product_id: pids[49], qty: '' }] });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.data.cleared, 2);
+    st = (await ql1('GET', '/api/stock')).data.rows;
+    assert.equal(st.find(x => x.product_id === pids[48]), undefined);
+
+    // Tạo phiếu hủy đã duyệt trên pids[1] (qty=2), thử sửa tồn đầu xuống 0 -> 409 và không sửa dòng nào trong batch
+    const w = await ql1('POST', '/api/waste', { product_id: pids[1], qty: 2, reason: 'Hỏng test' });
+    assert.equal((await ql1('POST', `/api/waste/${w.data.id}/decide`, { decision: 'duyet', solution: 'huy' })).status, 200);
+    const rNeg = await ql1('POST', '/api/opening', {
+      items: [
+        { product_id: pids[2], qty: 77, price: 33000 },
+        { product_id: pids[1], qty: 1, price: 20100 },
+      ],
+    });
+    assert.equal(rNeg.status, 409);
+    st = (await ql1('GET', '/api/stock')).data.rows;
+    assert.equal(st.find(x => x.product_id === pids[2]).qty, 3, 'batch lỗi phải không ghi dở dang');
+
+    // Chốt kiểm kho rồi sửa tồn đầu + giá -> cập nhật kk_closes + reprice kk_stock
+    const ck = (await ql1('GET', '/api/check')).data;
+    const lines = ck.lines.map(l => ({ product_id: l.product_id, actual: Math.max(0, l.book - 1) }));
+    assert.equal((await ql1('POST', '/api/check/save', { lines })).status, 200);
+    assert.equal((await ql1('POST', '/api/check/close')).status, 200);
+
+    const rEdit = await ql1('POST', '/api/opening', { items: [{ product_id: pids[0], qty: 105, price: 88000 }] });
+    assert.equal(rEdit.status, 200);
+    const done = (await ql1('GET', '/api/check')).data;
+    const line0 = done.lines.find(l => l.product_id === pids[0]);
+    assert.equal(line0.open, 105);
+    assert.equal(line0.used, 7); // trước đó open 99, actual 98 -> used 1; tăng open thêm 6 -> used = 7
+    assert.equal(line0.price, 88000);
+    st = (await ql1('GET', '/api/stock')).data.rows;
+    assert.equal(st.find(x => x.product_id === pids[0]).price, 88000);
+  } finally { s.close(); }
+});
+
+test('kkSummary COUNT(*) OVER(): KPI Mặt hàng hết tồn trả đúng tổng thật > 15', async () => {
+  const s = await boot();
+  try {
+    await s.app.withDb(s.rawDb, async () => {
+      for (let i = 1; i <= 20; i++) {
+        const res = await s.app.tools.run(
+          "insert into kk_products (branch_id, code, name, unit, price, source, active) values (null, ?, ?, 'kg', 10000, 'tong', 1)",
+          `ZERO${String(i).padStart(2, '0')}`, `Hết tồn ${i}`
+        );
+        await s.app.tools.run('insert into kk_stock (branch_id, product_id, open_qty, in_qty, huy_qty, price) values (1, ?, 0, 0, 0, 10000)', Number(res.lastInsertRowid));
+      }
+    });
+    const res = await fetch(s.base + '/internal/summary?days=7&branch=1', { headers: { 'X-Sync-Secret': SEC } });
+    assert.equal(res.status, 200);
+    const sum = await res.json();
+    const kpi = sum.kpis.find(k => k.label === 'Mặt hàng hết tồn');
+    const tbl = sum.tables.find(t => t.title === 'Hàng hết tồn');
+    assert.ok(kpi.value >= 20, `Kỳ vọng >= 20, nhận ${kpi.value}`);
+    assert.equal(tbl.rows.length, 15, 'Bảng vẫn limit 15 dòng');
+  } finally { s.close(); }
+});

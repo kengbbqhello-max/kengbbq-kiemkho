@@ -12,12 +12,13 @@
     "start": "node server.js",
     "demo": "node server.js --demo",
     "test": "node --test test/",
-    "test:cloud": "node --test test/cloud-kk.test.js test/cloud-sso.test.js test/cloud-summary.test.js test/pg-tx.test.js test/build-integrity.test.js test/safe.test.js",
+    "test:cloud": "node --test test/cloud-kk.test.js test/cloud-sso.test.js test/cloud-summary.test.js test/pg-tx.test.js test/build-integrity.test.js test/safe.test.js test/goi-b.test.js",
     "demo:cloud": "node demo-cloud.mjs",
     "build": "node build.mjs"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.3"
+    "@electric-sql/pglite": "^0.6.3",
+    "esbuild": "^0.28.2"
   },
   "dependencies": {
     "pg": "^8.23.1"

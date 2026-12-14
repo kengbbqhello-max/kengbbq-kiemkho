@@ -28,12 +28,12 @@ export const STATUS = { cho: 'Chờ duyệt', duyet: 'Đã duyệt', tu_choi: 'T
 export const statusBadge = s => `<span class="badge ${s === 'duyet' ? 'ok' : s === 'tu_choi' ? 'bad' : 'warn'}">${STATUS[s] || s}</span>`;
 export const PAY = { ca: 'Theo ca', gio: 'Theo giờ', thang: 'Lương tháng' };
 
-export async function api(path, { method = 'GET', body } = {}) {
+export async function api(path, { method = 'GET', body, signal } = {}) {
   const branch = localStorage.getItem('nv-branch'); // quản lý tất cả chi nhánh: chi nhánh đang chọn
-  const res = await fetch(path, { method, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(branch ? { 'X-Branch': branch } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const res = await fetch(path, { method, signal, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(branch ? { 'X-Branch': branch } : {}) }, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && !path.startsWith('/api/auth/')) { try { sessionStorage.removeItem('me:v1'); } catch {} location.reload(); throw new Error('Vui lòng đăng nhập'); }
-  if (!res.ok) throw new Error(data.error || 'Có lỗi xảy ra');
+  if (res.status === 401 && !path.startsWith('/api/auth/')) { try { sessionStorage.removeItem('me:v1'); } catch {} location.reload(); throw Object.assign(new Error('Vui lòng đăng nhập'), { status: 401 }); }
+  if (!res.ok) throw Object.assign(new Error(data.error || 'Có lỗi xảy ra'), { status: res.status });
   return data;
 }
 export const post = (path, body) => api(path, { method: 'POST', body: body || {} });

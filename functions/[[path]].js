@@ -10,8 +10,10 @@ export async function onRequest({ request, env, waitUntil }) {
   app ||= createApp({ syncSecret: env.SYNC_SECRET || '', khoUrl: env.KHO_URL || 'https://kengbbq-tongkho.pages.dev' });
   const { db: raw, stats, close } = connectPostgres(url, { ssl: !env.HYPERDRIVE, max: 3 });
   const db = request.method === 'GET' ? readCache(raw) : raw;
+  const bg = [];
+  const track = p => { const pr = Promise.resolve(p).catch(() => {}); bg.push(pr); waitUntil(pr); };
   try {
-    const res = await app.handle(request, { db, assets: r => env.ASSETS.fetch(r), waitUntil });
+    const res = await app.handle(request, { db, assets: r => env.ASSETS.fetch(r), waitUntil: track });
     const total = Date.now() - t0;
     const h = new Headers(res.headers);
     h.set('Server-Timing', `db;dur=${stats.dbMs};desc="q=${stats.queries}", total;dur=${total}`);
@@ -19,5 +21,5 @@ export async function onRequest({ request, env, waitUntil }) {
       console.log(JSON.stringify({ app: 'kiemkho', method: request.method, path: new URL(request.url).pathname, status: res.status, total, dbMs: stats.dbMs, queries: stats.queries }));
     }
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
-  } finally { waitUntil(close()); }
+  } finally { waitUntil(Promise.allSettled(bg).then(() => close())); }
 }

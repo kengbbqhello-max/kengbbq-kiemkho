@@ -65,34 +65,40 @@ export function readCache(db) {
   return { all: memo('all'), get: memo('get'), run: write('run'), insert: write('insert'), tx: write('tx') };
 }
 
-export async function edgeCacheJson(request, waitUntil, key, ttlSec, loader, { bypass = false, swrMs = 0 } = {}) {
+export async function edgeCacheJson(request, waitUntil, key, ttlSec, loader, { bypass = false, swrMs = 0, shouldCache = null } = {}) {
   const hasCache = typeof caches !== 'undefined' && request;
   if (!hasCache) return loader();
   const origin = new URL(request.url).origin;
   const req = new Request(`${origin}/__cache/${encodeURIComponent(key)}`);
   let cache;
   try { cache = await caches.open('keng-v1'); } catch { return loader(); }
-  const put = data => {
-    const res = new Response(JSON.stringify(data), {
+  const put = (data, defer = true) => {
+    if (data === undefined || data === null) return Promise.resolve();
+    if (shouldCache && !shouldCache(data)) return Promise.resolve();
+    const res = new Response(JSON.stringify({ _t: Date.now(), d: data }), {
       headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': `public, max-age=${ttlSec}` },
     });
     const p = cache.put(req, res).catch(() => {});
-    if (waitUntil) waitUntil(p);
+    if (defer && waitUntil) waitUntil(p);
+    return p;
   };
   if (!bypass) {
     const hit = await cache.match(req).catch(() => null);
     if (hit) {
       try {
-        const data = await hit.json();
-        if (swrMs > 0 && data && typeof data._at === 'number' && Date.now() - data._at > swrMs && waitUntil) {
-          waitUntil(Promise.resolve().then(loader).then(fresh => { if (fresh) put({ ...fresh, _at: Date.now() }); }).catch(() => {}));
+        const raw = await hit.json();
+        const isWrap = raw && typeof raw === 'object' && !Array.isArray(raw) && '_t' in raw && 'd' in raw;
+        const ts = isWrap ? raw._t : raw?._at;
+        const data = isWrap ? raw.d : raw;
+        if (swrMs > 0 && typeof ts === 'number' && Date.now() - ts > swrMs && waitUntil) {
+          waitUntil(Promise.resolve().then(loader).then(fresh => put(fresh, false)).catch(() => {}));
         }
         return data;
       } catch {}
     }
   }
   const fresh = await loader();
-  if (fresh !== undefined && fresh !== null) put(swrMs > 0 ? { ...fresh, _at: Date.now() } : fresh);
+  put(fresh, true);
   return fresh;
 }
 
