@@ -862,9 +862,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
               const html = await assetRes.text();
               if (html.includes('</head>')) {
                 const branches = u.branch_id ? allBr.filter(b => b.id === u.branch_id) : allBr;
-                const mePayload = { user: pub(u), chain: isChain(u), mgr: isMgr(u), demo, branches, _ssoAt: Date.now() };
+                const mePayload = { user: pub(u), chain: isChain(u), mgr: isMgr(u), demo, branches };
                 const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-                const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(${safeJson(mePayload)}));}catch{}</script>`;
+                const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(Object.assign(${safeJson(mePayload)},{_ssoAt:Date.now()})));}catch{}</script>`;
                 return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
               }
             }
