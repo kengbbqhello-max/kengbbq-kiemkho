@@ -27,3 +27,29 @@ test('đăng nhập một lần từ KẺNG BBQ TỔNG: mã đúng vào thẳng,
     assert.equal((await go(signSso(SEC, SITE, 'khong-co'))).status, 403, 'tài khoản không tồn tại');
   } finally { close(); }
 });
+
+test('Đợt 2B: /sso trả 200 HTML trực tiếp khi Accept: text/html (bỏ 302, chèn replaceState + me:v1, Referrer-Policy)', async () => {
+  const { db, app, rawDb } = await createCloudApp({ seed: seedDemo, syncSecret: SEC });
+  try {
+    const htmlAssets = async () => new Response('<!DOCTYPE html><html><head><title>KK</title></head><body>ok</body></html>', {
+      status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' },
+    });
+    const code = signSso(SEC, SITE);
+    const r = await app.handle(new Request('https://kk.test/sso?code=' + encodeURIComponent(code), {
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+    }), { db: rawDb, assets: htmlAssets });
+    assert.equal(r.status, 200);
+    assert.equal(r.headers.get('referrer-policy'), 'no-referrer');
+    assert.equal(r.headers.get('cache-control'), 'no-store');
+    const sc = r.headers.get('set-cookie') || '';
+    assert.match(sc, /^sid_kk=[0-9a-f]{48}; HttpOnly; SameSite=Lax; Path=\//);
+    const token = sc.split(';')[0].split('=')[1];
+    const html = await r.text();
+    assert.ok(html.includes('history.replaceState(null,"","/")'));
+    assert.ok(html.includes('sessionStorage.setItem("me:v1"'));
+    assert.ok(!html.includes(token));
+    const me = await app.handle(new Request('https://kk.test/api/auth/me', { headers: { Cookie: 'sid_kk=' + token } }), { db: rawDb });
+    assert.equal(me.status, 200);
+    assert.equal((await me.json()).user.role, 'quanly');
+  } finally { db.close(); }
+});

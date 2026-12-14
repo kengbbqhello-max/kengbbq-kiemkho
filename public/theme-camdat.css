@@ -38,3 +38,4 @@ a{color:#b04a1f}
 .auth-hero{background:linear-gradient(160deg,#c9692f 0%,#8a3d1b 100%)}
 .tabbar a,.tabbar button{color:#7a5a3c !important;opacity:1 !important}.tabbar a *,.tabbar button *{opacity:1 !important}
 .tabbar a.on,.tabbar button.on,.tabbar a.on *{color:#b04a1f !important;font-weight:800}
+@media (max-width: 900px), (prefers-reduced-motion: reduce) { body { background-attachment: scroll; } }

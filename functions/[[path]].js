@@ -21,5 +21,13 @@ export async function onRequest({ request, env, waitUntil }) {
       console.log(JSON.stringify({ app: 'kiemkho', method: request.method, path: new URL(request.url).pathname, status: res.status, total, dbMs: stats.dbMs, queries: stats.queries }));
     }
     return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
-  } finally { waitUntil(Promise.allSettled(bg).then(() => close())); }
+  } finally {
+    waitUntil((async () => {
+      while (bg.length) {
+        const batch = bg.splice(0);
+        await Promise.allSettled(batch);
+      }
+      await close();
+    })());
+  }
 }

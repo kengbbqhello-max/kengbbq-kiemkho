@@ -328,7 +328,13 @@ dialog::backdrop { background: rgba(36, 26, 18, .5); -webkit-backdrop-filter: bl
 .auth-hero li { -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .15); }
 .scan-log li .ip { margin-right: 2px; }
 .bulk-bar button.danger { background: #fff; }
-@media (max-width: 900px) { .gi { -webkit-backdrop-filter: none; backdrop-filter: none; } button, .btn { -webkit-backdrop-filter: none; backdrop-filter: none; } } /* điện thoại: bớt làm mờ cho mượt */
+@media (max-width: 900px), (prefers-reduced-motion: reduce) {
+  body { background-attachment: scroll; }
+  .gi, button, .btn, a.sm, .tabbar, .sheet, dialog, dialog::backdrop, #toast, .auth-hero li { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .tabbar { background: rgba(43, 32, 24, .96); }
+  .sheet { background: #fffcfb; }
+  dialog { background: #fffdfb; }
+} /* điện thoại: tắt làm mờ kính và nền cố định để cuộn mượt */
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 @media print { .gi::before, .gi::after { display: none; } }
 .side nav a:not(.on) .gi { background: linear-gradient(150deg, rgba(255, 255, 255, .36), rgba(255, 255, 255, .05) 65%); border-color: rgba(255, 255, 255, .3); color: #f4e4d3; }

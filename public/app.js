@@ -384,7 +384,14 @@ async function boot() {
     if (!booted) { booted = true; addEventListener('hashchange', () => { kDate = ''; routeFn(); }); }
     routeFn();
   };
+  const skipMe = !!(cached?._ssoAt && Date.now() - cached._ssoAt < 5000);
+  if (cached?._ssoAt) {
+    const { _ssoAt, ...clean } = cached;
+    cached = clean;
+    try { sessionStorage.setItem('me:v1', JSON.stringify(clean)); } catch {}
+  }
   if (cached?.user) mount(cached);
+  if (skipMe) return;
   try {
     const fresh = await api('/api/auth/me');
     const changed = !cached || authSig(cached) !== authSig(fresh);

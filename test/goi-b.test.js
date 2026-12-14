@@ -142,3 +142,33 @@ test('kkSummary COUNT(*) OVER(): KPI Mặt hàng hết tồn trả đúng tổng
     assert.equal(tbl.rows.length, 15, 'Bảng vẫn limit 15 dòng');
   } finally { s.close(); }
 });
+
+test('Đợt 2B: edgeCacheJson SWR nền chống chạy đúp trong cùng isolate và xả xong trước khi đóng pool', async () => {
+  const { edgeCacheJson } = await import('../src/cloud/pg.js');
+  const store = new Map(), prev = globalThis.caches;
+  globalThis.caches = {
+    open: async () => ({
+      async match(req) { const v = store.get(req.url); return v ? v.clone() : undefined; },
+      async put(req, res) { store.set(req.url, res.clone()); },
+    }),
+  };
+  try {
+    const req = new Request('https://kk.test/internal/summary?days=7');
+    store.set('https://kk.test/__cache/kk_swr_test', new Response(JSON.stringify({ _t: Date.now() - 40_000, d: { v: 1 } }), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+    }));
+    let calls = 0, closed = false;
+    const bg = [], track = p => bg.push(Promise.resolve(p).catch(() => {}));
+    const loader = async () => { calls++; await new Promise(r => setTimeout(r, 15)); assert.equal(closed, false); return { v: 2 }; };
+    const [a, b] = await Promise.all([
+      edgeCacheJson(req, track, 'kk_swr_test', 300, loader, { swrMs: 30_000 }),
+      edgeCacheJson(req, track, 'kk_swr_test', 300, loader, { swrMs: 30_000 }),
+    ]);
+    assert.equal(a.v, 1); assert.equal(b.v, 1);
+    while (bg.length) await Promise.allSettled(bg.splice(0));
+    closed = true;
+    assert.equal(calls, 1);
+    const c = await edgeCacheJson(req, track, 'kk_swr_test', 300, async () => ({ v: 9 }), { swrMs: 30_000 });
+    assert.equal(c.v, 2);
+  } finally { globalThis.caches = prev; }
+});

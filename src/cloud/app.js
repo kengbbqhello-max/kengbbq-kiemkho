@@ -843,17 +843,39 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
         if (P === '/sso' && M === 'GET') { // KẺNG BBQ TỔNG: đăng nhập một lần bằng mã 30 giây ký SYNC_SECRET; không có tên tài khoản trong mã thì vào bằng tài khoản quản lý chuỗi
           try {
             const p = await verifySsoWeb(url.searchParams.get('code'), syncSecret, 'kiemkho');
-            const u = p.a ? await q1("select * from kk_users where username = ? and active = 1", p.a) : await q1("select * from kk_users where branch_id is null and role = 'quanly' and active = 1 order by (username = 'admin') desc, id limit 1");
+            const token = crypto.randomBytes(24).toString('hex'), createdAt = now().toISOString();
+            const wantsHtml = (request.headers.get('accept') || '').includes('text/html') && typeof assets === 'function';
+            const uSql = p.a
+              ? "with u as (select * from kk_users where username = ? and active = 1 limit 1), ins as (insert into kk_sessions (token, user_id, created_at) select ?, u.id, ? from u returning user_id) select u.* from u join ins on ins.user_id = u.id"
+              : "with u as (select * from kk_users where branch_id is null and role = 'quanly' and active = 1 order by (username = 'admin') desc, id limit 1), ins as (insert into kk_sessions (token, user_id, created_at) select ?, u.id, ? from u returning user_id) select u.* from u join ins on ins.user_id = u.id";
+            const uArgs = p.a ? [p.a, token, createdAt] : [token, createdAt];
+            const [u, assetRes, allBr] = wantsHtml
+              ? await Promise.all([
+                  q1(uSql, ...uArgs),
+                  Promise.resolve().then(() => assets(new Request(new URL('/', request.url)))).catch(() => null),
+                  activeBranches(),
+                ])
+              : [await q1(uSql, ...uArgs), null, null];
             if (!u) throw Object.assign(new Error('Trang này chưa có tài khoản quản lý chuỗi'), { status: 403 });
-            const token = crypto.randomBytes(24).toString('hex'); await run('insert into kk_sessions values (?, ?, ?)', token, u.id, now().toISOString());
-            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': `sid_kk=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`, 'Cache-Control': 'no-store' } });
+            const cookie = `sid_kk=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`;
+            if (wantsHtml && assetRes?.ok && (assetRes.headers.get('content-type') || '').includes('text/html')) {
+              const html = await assetRes.text();
+              if (html.includes('</head>')) {
+                const branches = u.branch_id ? allBr.filter(b => b.id === u.branch_id) : allBr;
+                const mePayload = { user: pub(u), chain: isChain(u), mgr: isMgr(u), demo, branches, _ssoAt: Date.now() };
+                const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+                const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(${safeJson(mePayload)}));}catch{}</script>`;
+                return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
+              }
+            }
+            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': cookie, 'Cache-Control': 'no-store' } });
           } catch (e) { return new Response(ssoFail(e.status ? e.message : 'Lỗi máy chủ'), { status: e.status || 500, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }); }
         }
         if ((P === '/internal/sync' || P === '/internal/products') && M === 'POST') { secretOk(request); return json(200, P === '/internal/sync' ? await sync(await readBody(request)) : await syncProducts(await readBody(request, 2e6))); }
         if (P === '/internal/summary' && M === 'GET') { // Dashboard Tổng đọc số liệu tổng hợp (chỉ đọc)
           secretOk(request);
           const days = Math.min(Math.max(Number(url.searchParams.get('days')) || 7, 1), 90), branch = Number(url.searchParams.get('branch')) || 0, fresh = url.searchParams.get('fresh') === '1';
-          const out = await edgeCacheJson(request, waitUntil, `kk:sum:${days}:${branch}`, 30, () => kkSummary(q, { today: todayStr(), days, branch }), { bypass: fresh });
+          const out = await edgeCacheJson(request, waitUntil, `kk:sum:${days}:${branch}`, 300, () => kkSummary(q, { today: todayStr(), days, branch }), { bypass: fresh, swrMs: 30_000 });
           return json(200, out);
         }
         if (!P.startsWith('/api/')) return assets ? assets(request) : new Response('Không tìm thấy', { status: 404 });

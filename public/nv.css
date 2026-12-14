@@ -30,6 +30,7 @@ tr.off td { opacity: .55; }
 .hc-date { font-size: .9rem; color: #d9bfa8; text-transform: capitalize; }
 .hc-time { font-size: clamp(2.6rem, 9vw, 4rem); font-weight: 800; color: #fff; letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.15; margin: 4px 0; }
 .hc-state { display: inline-flex; gap: 8px; align-items: center; padding: 7px 16px; border-radius: 99px; background: rgba(255, 255, 255, .08); border: 1px solid rgba(255, 255, 255, .14); margin-bottom: 18px; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+@media (max-width: 900px), (prefers-reduced-motion: reduce) { .hc-state { -webkit-backdrop-filter: none; backdrop-filter: none; } }
 .hc-note { margin-top: 14px; font-size: .82rem; color: #b5a08d; }
 .clock-btn { display: flex; flex-direction: column; gap: 6px; width: 168px; height: 168px; border-radius: 50%; margin: 0 auto; font-size: 1.05rem; color: #fff; border: 1px solid rgba(255, 255, 255, .35);
   background: linear-gradient(180deg, rgba(255, 255, 255, .34), rgba(255, 255, 255, .02) 52%, rgba(0, 0, 0, .12)), linear-gradient(135deg, #ef9c4f, #c46a28);
