@@ -20,15 +20,16 @@ function wrap(exec, transaction) {
   return db;
 }
 
-export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), max = 3 } = {}) {
+export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), max = 3, pool: customPool } = {}) {
   const stats = { dbMs: 0, queries: 0 };
-  const pool = new Pool({
+  const pool = customPool || new Pool({
     connectionString: url,
     max,
     ssl: ssl ? { rejectUnauthorized: false } : false,
     connectionTimeoutMillis: 10_000,
     idleTimeoutMillis: 5_000,
   });
+  pool.on?.('error', () => {});
   const exec = s => async (text, params) => {
     const t0 = Date.now();
     const r = await s.query(text, params);
@@ -40,7 +41,7 @@ export function connectPostgres(url, { ssl = !/localhost|127.0.0.1/.test(url), m
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const out = await fn(wrap(exec(client), null));
+      const out = await fn(exec(client));
       await client.query('COMMIT');
       return out;
     } catch (e) {

@@ -1,36 +1,76 @@
 // Dựng dist cho Cloudflare Pages (project kengbbq-kiemkho): node build.mjs. File tĩnh phục vụ thẳng, chỉ /api/*, /internal/*, /sso chạy code.
-import { cpSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, renameSync, existsSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { extname, basename, join } from 'node:path';
 
-rmSync('dist', { recursive: true, force: true }); mkdirSync('dist', { recursive: true });
+rmSync('dist', { recursive: true, force: true }); mkdirSync('dist/assets', { recursive: true });
 cpSync('public', 'dist', { recursive: true });
 
-mkdirSync('dist/assets', { recursive: true });
-const map = new Map();
-for (const name of readdirSync('dist')) {
-  if (!/\.(js|css)$/.test(name)) continue;
-  const buf = readFileSync(join('dist', name));
-  const h = createHash('sha256').update(buf).digest('hex').slice(0, 8);
-  const hashed = name.replace(/\.(js|css)$/, `.${h}.$1`);
-  renameSync(join('dist', name), join('dist/assets', hashed));
-  map.set('/' + name, '/assets/' + hashed);
-}
-const rewrite = text => {
+// Content-hash mọi file .js/.css ở root dist/ -> /assets/<name>.<hash8>.<ext> (lặp cố định điểm)
+const hash8 = buf => createHash('sha256').update(buf).digest('hex').slice(0, 8);
+const escRe = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const rootFiles = readdirSync('dist', { withFileTypes: true }).filter(d => d.isFile()).map(d => d.name);
+const assetFiles = rootFiles.filter(f => /\.(js|css)$/.test(f));
+
+const contents = new Map(assetFiles.map(f => [f, readFileSync(join('dist', f), 'utf8')]));
+const applyMap = (text, map) => {
   let out = text;
-  for (const [oldP, newP] of map) out = out.replaceAll(`"${oldP}"`, `"${newP}"`).replaceAll(`'${oldP}'`, `'${newP}'`);
+  for (const [oldUrl, newUrl] of map) {
+    out = out.replace(new RegExp(`(['"\\(])${escRe(oldUrl)}(['"\\)])`, 'g'), `$1${newUrl}$2`);
+  }
   return out;
 };
-for (const name of readdirSync('dist')) {
-  if (/\.html$/.test(name)) writeFileSync(join('dist', name), rewrite(readFileSync(join('dist', name), 'utf8')));
-}
-for (const name of readdirSync('dist/assets')) {
-  if (/\.js$/.test(name)) writeFileSync(join('dist/assets', name), rewrite(readFileSync(join('dist/assets', name), 'utf8')));
-}
-for (const f of [...readdirSync('dist').filter(n => /\.html$/.test(n)).map(n => join('dist', n)), ...readdirSync('dist/assets').filter(n => /\.js$/.test(n)).map(n => join('dist/assets', n))]) {
-  for (const m of readFileSync(f, 'utf8').matchAll(/\/assets\/[a-zA-Z0-9._-]+/g)) {
-    if (!existsSync(join('dist', m[0]))) throw new Error(`Thiếu file sau build: ${m[0]} (tham chiếu ở ${f})`);
+let finalMap = new Map(assetFiles.map(f => ['/' + f, '/' + f]));
+let finalContents = new Map(contents);
+let converged = false;
+for (let pass = 0; pass < 8; pass++) {
+  const nextContents = new Map();
+  const nextMap = new Map();
+  for (const f of assetFiles) {
+    const out = applyMap(contents.get(f), finalMap);
+    const ext = extname(f), base = basename(f, ext);
+    nextContents.set(f, out);
+    nextMap.set('/' + f, `/assets/${base}.${hash8(out)}${ext}`);
   }
+  const same = [...nextMap].every(([k, v]) => finalMap.get(k) === v);
+  finalMap = nextMap;
+  finalContents = nextContents;
+  if (same) { converged = true; break; }
+}
+if (!converged) throw new Error('Không hội tụ hash asset sau 8 lượt (có import vòng tròn?)');
+
+const writtenAssets = new Set();
+for (const f of assetFiles) {
+  const newUrl = finalMap.get('/' + f);
+  writeFileSync(join('dist', newUrl.slice(1)), finalContents.get(f));
+  writtenAssets.add(newUrl);
+  unlinkSync(join('dist', f));
+}
+
+const verifyText = (label, text) => {
+  for (const oldUrl of finalMap.keys()) {
+    if (new RegExp(`(['"\\(])${escRe(oldUrl)}(['"\\)])`).test(text)) {
+      throw new Error(`Chưa đổi hết đường dẫn ${oldUrl} trong ${label}`);
+    }
+  }
+  for (const m of text.matchAll(/\/assets\/[A-Za-z0-9_.-]+/g)) {
+    if (!writtenAssets.has(m[0]) || !existsSync(join('dist', m[0].slice(1)))) {
+      throw new Error(`Thiếu file đích ${m[0]} trong ${label}`);
+    }
+  }
+  for (const m of text.matchAll(/\/(?:vendor|fonts|img)\/[A-Za-z0-9_./-]+\.(?:js|css|wasm|woff2?|png|webp|svg|jpg|jpeg|ico)/g)) {
+    if (!existsSync(join('dist', m[0].slice(1)))) {
+      throw new Error(`Thiếu tài nguyên tĩnh ${m[0]} trong ${label}`);
+    }
+  }
+};
+
+for (const f of assetFiles) verifyText(finalMap.get('/' + f), finalContents.get(f));
+for (const f of rootFiles.filter(f => f.endsWith('.html'))) {
+  const htmlPath = join('dist', f);
+  const updated = applyMap(readFileSync(htmlPath, 'utf8'), finalMap);
+  writeFileSync(htmlPath, updated);
+  verifyText(f, updated);
 }
 
 writeFileSync('dist/_routes.json', JSON.stringify({ version: 1, include: ['/api/*', '/internal/*', '/sso'], exclude: [] }, null, 1));
@@ -61,5 +101,7 @@ writeFileSync('dist/_headers', `/assets/*
   Cache-Control: public, max-age=604800
 /*.html
   Cache-Control: public, max-age=0, must-revalidate
+/
+  Cache-Control: public, max-age=0, must-revalidate
 `);
-console.log('Đã dựng dist (' + map.size + ' assets đã hash)');
+console.log('Đã dựng dist (' + finalMap.size + ' assets đã hash)');
