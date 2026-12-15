@@ -246,7 +246,13 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
     const cntMap = new Map(cnts.map(r => [r.category, r.n]));
     return [...cats.map(c => ({ name: c.name, own: false, own_products: 0 })), ...ownCats.map(c => ({ name: c.name, own: true, own_products: cntMap.get(c.name) || 0 }))];
   });
-  R('POST', '/api/categories', async ({ user, body }) => { needMgr(user); const b = await writeBranch(user), name = str(body.name, 'tên phân loại', 40); if (await catExists(b, name)) throw bad('Phân loại này đã có'); await run('insert into kk_branch_categories (branch_id, name) values (?,?)', b, name); return { ok: true }; });
+  R('POST', '/api/categories', async ({ user, body }) => {
+    needMgr(user); const b = await writeBranch(user), name = str(body.name, 'tên phân loại', 40);
+    if (await catExists(b, name)) throw bad('Phân loại này đã có');
+    try { await run('insert into kk_branch_categories (branch_id, name) values (?,?)', b, name); }
+    catch (e) { if (e?.code === '23505') throw bad('Phân loại này đã có', 409); throw e; }
+    return { ok: true };
+  });
   R('POST', '/api/categories/delete', async ({ user, body }) => { needMgr(user); const b = await writeBranch(user), name = str(body.name, 'tên phân loại', 40); if (!await q1('select 1 from kk_branch_categories where branch_id = ? and name = ?', b, name)) throw bad('Chỉ xóa được phân loại do chi nhánh tự thêm', 403);
     if (await q1('select 1 from kk_products where active = 1 and branch_id = ? and category = ?', b, name)) throw bad('Còn sản phẩm thuộc phân loại này, hãy chuyển sản phẩm sang phân loại khác trước', 409); await run('delete from kk_branch_categories where branch_id = ? and name = ?', b, name); return { ok: true }; });
 
@@ -294,10 +300,26 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   R('GET', '/api/low', async ({ user, req, query }) => { needMgr(user); return await lowItems(await scopeIds(user, req, query)); });
   R('POST', '/api/products', async ({ user, body }) => {
     needMgr(user); const b = await writeBranch(user), code = str(body.code, 'mã hàng', 40).toUpperCase(), name = str(body.name, 'tên hàng', 120), unit = str(body.unit, 'đơn vị', 20), price = money(body.price), category = str(body.category, 'phân loại', 40, false), id = Number(body.id) || 0; if (category && !await catExists(b, category)) throw bad('Phân loại chưa có. Hãy bấm "Thêm phân loại" trước.');
-    if (id) { const p = await q1('select * from kk_products where id = ? and branch_id = ?', id, b); if (!p) throw bad('Chỉ sửa được hàng do chi nhánh tự thêm', 403);
-      if (await q1('select 1 from kk_products where branch_id = ? and code = ? and id <> ?', b, code, id)) throw bad('Mã hàng đã có'); await run('update kk_products set code = ?, name = ?, unit = ?, price = ?, category = ? where id = ?', code, name, unit, price, category, id); return { id }; }
+    if (id) {
+      const p = await q1('select * from kk_products where id = ? and branch_id = ?', id, b);
+      if (!p) throw bad('Chỉ sửa được hàng do chi nhánh tự thêm', 403);
+      if (await q1('select 1 from kk_products where active = 1 and code = ? and (branch_id is null or branch_id = ?) and id <> ?', code, b, id)) throw bad('Mã hàng đã có (có thể trùng hàng đồng bộ từ Kho Tổng)');
+      if (await q1('select 1 from kk_products where branch_id = ? and code = ? and id <> ?', b, code, id)) throw bad('Mã hàng này đã từng dùng cho hàng cũ của chi nhánh (hãy thêm mới với mã đó để khôi phục, hoặc chọn mã khác)', 409);
+      try { await run('update kk_products set code = ?, name = ?, unit = ?, price = ?, category = ? where id = ?', code, name, unit, price, category, id); }
+      catch (e) { if (e?.code === '23505') throw bad('Mã hàng đã có', 409); throw e; }
+      return { id };
+    }
     if (await q1('select 1 from kk_products where active = 1 and code = ? and (branch_id is null or branch_id = ?)', code, b)) throw bad('Mã hàng đã có (có thể trùng hàng đồng bộ từ Kho Tổng)');
-    return { id: Number((await run("insert into kk_products (branch_id, code, name, unit, price, category, source) values (?,?,?,?,?,?,'cn')", b, code, name, unit, price, category)).lastInsertRowid) };
+    const old = await q1('select id from kk_products where branch_id = ? and code = ? and active = 0', b, code);
+    if (old) {
+      await tx(async () => {
+        await run("update kk_products set name = ?, unit = ?, price = ?, category = ?, active = 1, source = 'cn' where id = ?", name, unit, price, category, old.id);
+        await run('update kk_stock set price = ? where branch_id = ? and product_id = ? and open_qty = 0 and in_qty = 0 and huy_qty = 0', price, b, old.id);
+      });
+      return { id: old.id };
+    }
+    try { return { id: Number((await run("insert into kk_products (branch_id, code, name, unit, price, category, source) values (?,?,?,?,?,?,'cn')", b, code, name, unit, price, category)).lastInsertRowid) }; }
+    catch (e) { if (e?.code === '23505') throw bad('Mã hàng đã có', 409); throw e; }
   });
   R('POST', '/api/products/:id/delete', async ({ user, params }) => { needMgr(user); const b = await writeBranch(user); if (!await q1('select 1 from kk_products where id = ? and branch_id = ?', int(params.id, 'hàng', { min: 1 }), b)) throw bad('Chỉ xóa được hàng do chi nhánh tự thêm', 403); await run('update kk_products set active = 0 where id = ?', Number(params.id)); return { ok: true }; });
   R('POST', '/api/stock/price', async ({ user, body }) => { // quản lý/leader đặt giá nhập hiện tại của một mặt hàng ở chi nhánh

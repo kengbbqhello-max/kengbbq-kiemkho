@@ -183,3 +183,49 @@ test('mobile topbar dùng .top-act chuẩn 8px, sửa hover và làm rõ nút x�
   assert.match(style, /\.topbar \.icon-btn:hover\s*\{/);
   assert.match(kk, /\.rline button\.icon-btn\s*\{/);
 });
+
+test('POST /api/products: thêm lại mã hàng chi nhánh từng xóa (active=0) tự khôi phục 200, không nổ 500 23505', async () => {
+  const s = await boot();
+  try {
+    const ql1 = await s.as('ql1'), ql2 = await s.as('ql2');
+    const c1 = await ql1('POST', '/api/products', { code: 'RETEST01', name: 'Hàng CN1 v1', unit: 'kg', price: 50000, category: '' });
+    assert.equal(c1.status, 200);
+    const oldId = c1.data.id;
+    // Ghi thử dòng tồn 0 với giá cũ để kiểm tra khôi phục cập nhật luôn giá mặc định
+    await s.app.withDb(s.rawDb, () => s.app.tools.run('insert into kk_stock (branch_id, product_id, open_qty, in_qty, huy_qty, price) values (1, ?, 0, 0, 0, 50000)', oldId));
+    const del = await ql1('POST', `/api/products/${oldId}/delete`);
+    assert.equal(del.status, 200);
+    // CN2 thêm cùng mã RETEST01 vẫn OK
+    const c2 = await ql2('POST', '/api/products', { code: 'RETEST01', name: 'Hàng CN2', unit: 'chai', price: 30000, category: '' });
+    assert.equal(c2.status, 200);
+    // CN1 thêm lại RETEST01 -> tự mở lại (active=1) với tên & giá mới, không nổ 500
+    const re = await ql1('POST', '/api/products', { code: 'retest01', name: 'Hàng CN1 v2', unit: 'gói', price: 65000, category: '' });
+    assert.equal(re.status, 200);
+    assert.equal(re.data.id, oldId);
+    const list1 = (await ql1('GET', '/api/products')).data;
+    const item = list1.find(x => x.code === 'RETEST01');
+    assert.ok(item, 'phải hiện lại trong danh sách sản phẩm CN1');
+    assert.equal(item.name, 'Hàng CN1 v2');
+    assert.equal(item.unit, 'gói');
+    assert.equal(item.price, 65000);
+    const stPrice = await s.app.withDb(s.rawDb, () => s.app.tools.q1('select price from kk_stock where branch_id = 1 and product_id = ?', oldId));
+    assert.equal(stPrice.price, 65000);
+  } finally { s.close(); }
+});
+
+test('POST /api/products (sửa): chặn đổi mã trùng hàng Kho Tổng hoặc hàng cũ đã xóa, trả 400/409 rõ ràng', async () => {
+  const s = await boot();
+  try {
+    const ql1 = await s.as('ql1');
+    const a = await ql1('POST', '/api/products', { code: 'EDITA', name: 'Hàng A', unit: 'kg', price: 10000, category: '' });
+    const b = await ql1('POST', '/api/products', { code: 'EDITB', name: 'Hàng B', unit: 'kg', price: 20000, category: '' });
+    assert.equal(a.status, 200); assert.equal(b.status, 200);
+    assert.equal((await ql1('POST', `/api/products/${a.data.id}/delete`)).status, 200);
+    // Đổi EDITB -> EDITA (hàng cũ đã xóa) -> 409 rõ ràng, không 500
+    const r1 = await ql1('POST', '/api/products', { id: b.data.id, code: 'EDITA', name: 'Hàng B', unit: 'kg', price: 20000, category: '' });
+    assert.equal(r1.status, 409);
+    // Đổi EDITB -> BC01 (hàng Kho Tổng) -> 400 rõ ràng
+    const r2 = await ql1('POST', '/api/products', { id: b.data.id, code: 'BC01', name: 'Hàng B', unit: 'kg', price: 20000, category: '' });
+    assert.equal(r2.status, 400);
+  } finally { s.close(); }
+});
