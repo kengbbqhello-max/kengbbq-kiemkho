@@ -172,3 +172,14 @@ test('Đợt 2B: edgeCacheJson SWR nền chống chạy đúp trong cùng isolat
     assert.equal(c.v, 2);
   } finally { globalThis.caches = prev; }
 });
+
+test('mobile topbar dùng .top-act chuẩn 8px, sửa hover và làm rõ nút xóa dòng .rline', async () => {
+  const { readFileSync } = await import('node:fs');
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const style = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+  const kk = readFileSync(new URL('../public/kk.css', import.meta.url), 'utf8');
+  assert.match(app, /<div class="top-act">\$\{noMore \? `<button class="icon-btn" data-pw[^>]*>\$\{ic\('key'\)\}<\/button>` : ''\}<button class="icon-btn" data-logout/);
+  assert.match(style, /\.topbar \.top-act\s*\{/);
+  assert.match(style, /\.topbar \.icon-btn:hover\s*\{/);
+  assert.match(kk, /\.rline button\.icon-btn\s*\{/);
+});

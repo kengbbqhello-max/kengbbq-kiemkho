@@ -53,7 +53,11 @@ main { max-width: 1280px; margin: 0 auto; padding: 32px 32px 64px; }
 .topbar, .tabbar { display: none; }
 .topbar { position: sticky; top: 0; z-index: 30; background: var(--grad); color: #fff; padding: 12px 16px 14px; align-items: center; gap: 12px;
           border-radius: 0 0 22px 22px; box-shadow: 0 10px 30px -18px rgba(36, 26, 18, .8); }
-.topbar .brand img { width: 40px; height: 40px; border-radius: 12px; }
+.topbar .brand { min-width: 0; flex: 1; }
+.topbar .brand img { width: 40px; height: 40px; border-radius: 12px; flex: 0 0 auto; }
+.topbar .brand span { min-width: 0; }
+.topbar .brand b, .topbar .brand small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.topbar .top-act { margin-left: auto; display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .topbar .ttl { margin-left: auto; text-align: right; font-size: .8rem; color: var(--cream); }
 .topbar .ttl b { display: block; color: #fff; font-size: .95rem; }
 .icon-btn { position: relative; width: 42px; height: 42px; border-radius: 14px; display: grid; place-items: center; background: rgba(255, 255, 255, .14); color: #fff; text-decoration: none; font-size: 1.15rem; border: 0; padding: 0; }
@@ -308,6 +312,9 @@ button.danger:hover { background: linear-gradient(180deg, #fff, #fbe6e3); border
 /* nút nằm trong thanh khác: giữ kiểu phẳng của thanh đó */
 .tabbar button, .tabs button, .chips button, .s-side button, .s-nav button, .s-nav a, .pick-list button, .icon-btn { box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; transform: none; }
 .tabbar button:hover, .tabs button:hover, .chips button:hover, .s-side button:hover, .pick-list button:hover { transform: none; }
+.topbar .icon-btn:hover { background: linear-gradient(180deg, rgba(255, 255, 255, .36), rgba(255, 255, 255, .14)); border-color: rgba(255, 255, 255, .42); box-shadow: none; transform: none; }
+.tabbar button:not(.on):hover { background: transparent; border-color: transparent; box-shadow: none; transform: none; }
+.tabbar button.on:hover { box-shadow: none; transform: none; }
 .tabs { background: linear-gradient(180deg, rgba(139, 94, 60, .14), rgba(139, 94, 60, .07)); box-shadow: inset 0 1px 2px rgba(59, 45, 34, .1); }
 .tabs button.on { background: var(--glass-btn); box-shadow: inset 0 1px 0 #fff, 0 4px 10px -4px rgba(59, 45, 34, .4); }
 .side .me button { background: linear-gradient(180deg, rgba(255, 255, 255, .16), rgba(255, 255, 255, .04)); border: 1px solid rgba(255, 255, 255, .2); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25); color: var(--cream); }
