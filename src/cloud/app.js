@@ -166,6 +166,30 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
     return await q1('select * from kk_products where active = 1 and code = ? and (branch_id is null or branch_id = ?) order by branch_id is null desc', code, b) || mk();
   }
 
+  // ---------- chốt bù ngày cũ ----------
+  // Ngày quên chốt: quản lý, leader, tổng chốt bù được nếu là ngày sau lần chốt gần nhất, trong 14 ngày. Phải chốt từ ngày cũ nhất trước.
+  const lastClosedDate = async b => (await q1("select max(date) d from kk_checks where branch_id = ? and status = 'chot'", b)).d;
+  const missedDays = async b => { const t = todayStr(), last = await lastClosedDate(b), out = []; if (!last) return out; for (let i = 1; i <= 14; i++) { const d = addDays(t, -i); if (d <= last) break; out.unshift(d); } return out; };
+  const requireMissed = async (user, b, d) => {
+    needMgr(user); const days = await missedDays(b);
+    if (!days.includes(d)) throw bad('Ngày này không chốt bù được (đã chốt, quá 14 ngày, hoặc đã có ngày mới hơn được chốt)', 409);
+    if (d !== days[0]) throw bad(`Hãy chốt bù ngày cũ nhất (${days[0]}) trước`, 409);
+  };
+  const endOfDay = d => new Date(d + 'T23:59:59+07:00').toISOString(); // chốt bù: mốc chốt là cuối ngày đó để phiếu nhập/hủy sau đó tính cho ngày sau
+  // Sổ sách tại cuối ngày d: bỏ phần nhập/hủy phát sinh sau ngày d (chỉ khác hôm nay khi chốt bù). in_after/huy_after là phần giữ lại cho kỳ sau.
+  async function bookRows(b, d) {
+    if (d === todayStr()) return await q(`select s.*, p.code, p.name, p.unit, p.category, p.price pprice, 0 in_after, 0 huy_after from kk_stock s join kk_products p on p.id = s.product_id where s.branch_id = ? and p.active = 1 order by ${PORD}`, b);
+    const rows = await q(`select s.*, p.code, p.name, p.unit, p.category, p.price pprice,
+        coalesce((select sum(i.qty) from kk_receipt_items i join kk_receipts r on r.id = i.receipt_id where r.branch_id = s.branch_id and i.product_id = s.product_id and r.date > ?), 0) in_after,
+        coalesce((select sum(w.qty) from kk_waste w where w.branch_id = s.branch_id and w.product_id = s.product_id and w.status = 'duyet' and to_char(w.decided_at::timestamptz at time zone 'Asia/Ho_Chi_Minh', 'YYYY-MM-DD') > ?), 0) huy_after
+      from kk_stock s join kk_products p on p.id = s.product_id where s.branch_id = ? and p.active = 1 order by ${PORD}`, d, d, b);
+    return rows.map(r => ({ ...r, in_qty: r3(r.in_qty - r.in_after), huy_qty: r3(r.huy_qty - r.huy_after) })).filter(r => r.open_qty || r.in_qty || r.huy_qty); // hàng mới phát sinh sau ngày d không thuộc phiếu này
+  }
+  // Ngày d là hôm nay thì cần quyền ghi của chi nhánh; ngày cũ thì quản lý/leader/tổng (tổng chọn chi nhánh ở thanh trên)
+  const mgrBranch = async (user, req) => { needMgr(user); return user.branch_id ? await writeBranch(user) : await checkBranch(user, req, {}); }; // quản lý/leader: chi nhánh của mình; tổng: chi nhánh đang chọn
+  const dayBranch = async (user, req, d) => { if (d === todayStr()) return await writeBranch(user); const b = await mgrBranch(user, req); await requireMissed(user, b, d); return b; };
+
+  const dayOf = async (user, req, body) => { const t = body.date ? date(body.date) : todayStr(); return [t, await dayBranch(user, req, t)]; }; // ngày thao tác (mặc định hôm nay) và chi nhánh
   // ---------- phiếu kiểm kho cuối ngày ----------
   const checkOf = async (b, d) => await q1('select * from kk_checks where branch_id = ? and date = ?', b, d);
   async function checkView(user, b, d) {
@@ -178,13 +202,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
       return { date: d, branch_id: b, status: 'chot', closed_at: ck.closed_at, closed_by: closer?.name || '',
         lines: rows.map(r => ({ product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, actual: r.actual_qty, ...(mgr ? { open: r.open_qty, in: r.in_qty, huy: r.huy_qty, book: r3(r.open_qty + r.in_qty - r.huy_qty), used: r.used_qty, price: r.price, used_value: Math.round(r.used_qty * r.price) } : {}) })) };
     }
+    if (d !== todayStr()) await requireMissed(user, b, d); // ngày cũ: chỉ quản lý, leader, tổng và chỉ ngày chưa chốt
     const [draftRows, rows, mins] = await Promise.all([
       ck ? q('select product_id, actual from kk_check_lines where check_id = ?', ck.id) : Promise.resolve([]),
-      q(`select s.*, p.code, p.name, p.unit, p.category, p.price pprice from kk_stock s join kk_products p on p.id = s.product_id where s.branch_id = ? and p.active = 1 order by ${PORD}`, b),
+      bookRows(b, d),
       minMap([b]),
     ]);
     const draft = new Map(draftRows.map(r => [r.product_id, r.actual]));
-    return { date: d, branch_id: b, status: 'mo', lines: rows.map(r => ({ product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, min: mins.get(b + ':' + r.product_id) || 0, actual: draft.get(r.product_id) ?? null, ...(mgr ? { book: avail(r) } : {}) })) }; // nhân viên kiểm "mù": không thấy sổ sách nên không suy ra được lượng xuất dùng
+    return { date: d, branch_id: b, status: 'mo', retro: d !== todayStr(), lines: rows.map(r => ({ product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, min: mins.get(b + ':' + r.product_id) || 0, actual: draft.get(r.product_id) ?? null, ...(mgr ? { book: avail(r) } : {}) })) }; // nhân viên kiểm "mù": không thấy sổ sách nên không suy ra được lượng xuất dùng
   }
 
   // ---------- API ----------
@@ -526,8 +551,9 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   R('POST', '/api/receipts/:id/delete', async ({ user, params }) => await changeReceipt(user, params.id, null));
 
   // sửa số đếm của một ngày đã chốt: xuất dùng ngày đó và tồn đầu của lần kế tiếp tự tính lại
-  R('POST', '/api/check/edit', async ({ user, body }) => {
-    const b = await mine(user), d = date(body.date, 'ngày'), pid = int(body.product_id, 'hàng', { min: 1 }), n = qty(body.actual, 'số đếm thực tế', { min: 0 });
+  R('POST', '/api/check/edit', async ({ user, req, body }) => {
+    const b = await mgrBranch(user, req), // tổng cũng sửa được, ở chi nhánh đang chọn
+       d = date(body.date, 'ngày'), pid = int(body.product_id, 'hàng', { min: 1 }), n = qty(body.actual, 'số đếm thực tế', { min: 0 });
     const c = await q1("select c.*, k.closed_at, p.name from kk_closes c join kk_checks k on k.id = c.check_id join kk_products p on p.id = c.product_id where c.branch_id = ? and c.date = ? and c.product_id = ?", b, d, pid);
     if (!c) throw bad('Không có số đã chốt của mặt hàng này trong ngày đó', 404);
     return await tx(async () => {
@@ -683,15 +709,16 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   R('GET', '/api/check', async ({ user, req, query }) => await checkView(user, await checkBranch(user, req, query), query.date ? date(query.date) : todayStr()));
   R('GET', '/api/check/history', async ({ user, req, query }) => { needMgr(user); const ids = await scopeIds(user, req, query), br = await activeBranches();
     return (await q(`select c.id, c.branch_id, c.date, c.closed_at, coalesce(sum(l.used_qty * l.price), 0) used_value, count(l.product_id) items from kk_checks c left join kk_closes l on l.check_id = c.id where c.branch_id in (${inList(ids)}) and c.status = 'chot' group by c.id order by c.date desc, c.id desc limit 60`)).map(r => ({ ...r, used_value: Math.round(r.used_value), branch: br.find(b => b.id === r.branch_id)?.name || '' })); });
-  R('POST', '/api/check/save', async ({ user, body }) => {
-    const b = await writeBranch(user), t = todayStr();
+  R('GET', '/api/check/missed', async ({ user, req, query }) => { needMgr(user); return { days: await missedDays(await checkBranch(user, req, query)) }; });
+  R('POST', '/api/check/save', async ({ user, req, body }) => {
+    const [t, b] = await dayOf(user, req, body);
     const lines = Array.isArray(body.lines) ? body.lines : [];
     const pids = lines.map(l => int(l.product_id, 'hàng', { min: 1 }));
     const [ck0, inStock] = await Promise.all([
       checkOf(b, t),
       pids.length ? q('select product_id from kk_stock where branch_id = ? and product_id = any(?::int[])', b, pids) : Promise.resolve([]),
     ]);
-    if (ck0?.status === 'chot') throw bad('Hôm nay đã chốt kiểm kho', 409);
+    if (ck0?.status === 'chot') throw bad('Ngày này đã chốt kiểm kho', 409);
     const stockSet = new Set(inStock.map(r => r.product_id));
     const delIds = [], upMap = new Map();
     for (let k = 0; k < lines.length; k++) {
@@ -704,7 +731,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
     return await tx(async () => {
       await run('insert into kk_checks (branch_id, date) values (?,?) on conflict (branch_id, date) do nothing', b, t);
       const ck = await q1('select * from kk_checks where branch_id = ? and date = ?', b, t);
-      if (ck.status === 'chot') throw bad('Hôm nay đã chốt kiểm kho', 409);
+      if (ck.status === 'chot') throw bad('Ngày này đã chốt kiểm kho', 409);
       if (delIds.length) await run('delete from kk_check_lines where check_id = ? and product_id = any(?::int[])', ck.id, delIds);
       if (upPids.length) {
         await run(`insert into kk_check_lines (check_id, product_id, actual)
@@ -714,37 +741,39 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
       return { ok: true };
     });
   });
-  R('POST', '/api/check/close', async ({ user }) => {
-    const b = await writeBranch(user), t = todayStr();
+  R('POST', '/api/check/close', async ({ user, req, body }) => {
+    const [t, b] = await dayOf(user, req, body);
     await tx(async () => {
       const ck = await q1('select * from kk_checks where branch_id = ? and date = ? for update', b, t);
-      if (ck?.status === 'chot') throw bad('Hôm nay đã chốt kiểm kho', 409);
+      if (!ck && t !== todayStr()) throw bad('Chưa có số đếm nào cho ngày này, hãy nhập và lưu nháp trước');
+      if (ck?.status === 'chot') throw bad('Ngày này đã chốt kiểm kho', 409);
       const [rows, draftRows] = await Promise.all([
-        q('select s.*, p.price pprice from kk_stock s join kk_products p on p.id = s.product_id where s.branch_id = ? and p.active = 1', b),
+        bookRows(b, t),
         ck ? q('select product_id, actual from kk_check_lines where check_id = ?', ck.id) : Promise.resolve([]),
       ]);
       if (!rows.length) throw bad('Kho chưa có hàng nào để kiểm');
       const draft = new Map(draftRows.map(r => [r.product_id, r.actual])), miss = rows.filter(r => !draft.has(r.product_id));
       if (miss.length) throw bad(`Còn ${miss.length} mặt hàng chưa nhập số đếm. Hàng hết thì nhập 0.`);
-      const pids = [], opens = [], ins = [], huys = [], acts = [], useds = [], prs = [];
+      const pids = [], opens = [], ins = [], huys = [], acts = [], useds = [], prs = [], inAfters = [], huyAfters = [];
       for (const r of rows) {
         const act = draft.get(r.product_id), pr = priceOf(r);
-        pids.push(r.product_id); opens.push(r.open_qty); ins.push(r.in_qty); huys.push(r.huy_qty);
+        pids.push(r.product_id); opens.push(r.open_qty); ins.push(r.in_qty); huys.push(r.huy_qty); inAfters.push(r.in_after); huyAfters.push(r.huy_after);
         acts.push(act); useds.push(r3(avail(r) - act)); prs.push(pr);
       }
       await run(`insert into kk_closes (check_id, branch_id, date, product_id, open_qty, in_qty, huy_qty, actual_qty, used_qty, price)
         select ?, ?, ?, u.pid, u.op, u.in_q, u.huy_q, u.act, u.used, u.pr
         from unnest(?::int[], ?::double precision[], ?::double precision[], ?::double precision[], ?::double precision[], ?::double precision[], ?::bigint[]) as u(pid, op, in_q, huy_q, act, used, pr)`,
         ck.id, b, t, pids, opens, ins, huys, acts, useds, prs);
-      await run(`update kk_stock s set open_qty = u.act, in_qty = 0, huy_qty = 0, price = u.pr
-        from unnest(?::int[], ?::double precision[], ?::bigint[]) as u(pid, act, pr)
-        where s.branch_id = ? and s.product_id = u.pid`, pids, acts, prs, b);
-      await run("update kk_checks set status = 'chot', closed_by = ?, closed_at = ? where id = ?", user.id, now().toISOString(), ck.id);
+      await run(`update kk_stock s set open_qty = u.act, in_qty = u.ia, huy_qty = u.ha, price = u.pr
+        from unnest(?::int[], ?::double precision[], ?::bigint[], ?::double precision[], ?::double precision[]) as u(pid, act, pr, ia, ha)
+        where s.branch_id = ? and s.product_id = u.pid`, pids, acts, prs, inAfters, huyAfters, b);
+      await run("update kk_checks set status = 'chot', closed_by = ?, closed_at = ? where id = ?", user.id, t === todayStr() ? now().toISOString() : endOfDay(t), ck.id);
+      if (t !== todayStr()) await audit(b, user, `Chốt bù kiểm kho ngày ${t}`, 'chưa chốt', `${rows.length} mặt hàng`);
     });
     return { ok: true, low: isMgr(user) ? await lowItems([b]) : [] }; // báo ngay những hàng dưới tồn min sau khi chốt
   });
-  R('POST', '/api/check/reopen', async ({ user }) => { // mở lại chỉ khi là phiếu chốt gần nhất và chưa có nhập/hủy nào phát sinh sau đó
-    needMgr(user); const b = await writeBranch(user), ck = await q1("select * from kk_checks where branch_id = ? and status = 'chot' order by date desc, id desc limit 1", b); if (!ck) throw bad('Chưa có phiếu nào đã chốt');
+  R('POST', '/api/check/reopen', async ({ user, req }) => { // mở lại chỉ khi là phiếu chốt gần nhất và chưa có nhập/hủy nào phát sinh sau đó
+    const b = await mgrBranch(user, req), ck = await q1("select * from kk_checks where branch_id = ? and status = 'chot' order by date desc, id desc limit 1", b); if (!ck) throw bad('Chưa có phiếu nào đã chốt');
     if (await q1('select 1 from kk_receipts where branch_id = ? and created_at > ?', b, ck.closed_at) || await q1("select 1 from kk_waste where branch_id = ? and status = 'duyet' and decided_at > ?", b, ck.closed_at)) throw bad('Đã có nhập hàng hoặc duyệt hủy sau khi chốt nên không mở lại được', 409);
     return await tx(async () => { for (const c of await q('select * from kk_closes where check_id = ?', ck.id)) await run('update kk_stock set open_qty = ?, in_qty = ?, huy_qty = ? where branch_id = ? and product_id = ?', c.open_qty, c.in_qty, c.huy_qty, b, c.product_id);
       await run('delete from kk_closes where check_id = ?', ck.id); await run("update kk_checks set status = 'mo', closed_by = null, closed_at = null where id = ?", ck.id); return { ok: true, date: ck.date }; });

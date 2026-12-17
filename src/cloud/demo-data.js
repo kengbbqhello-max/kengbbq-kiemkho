@@ -19,7 +19,7 @@ export async function seedDemo({ run, hashPw, addDays, today, kho }) {
   for (const b of [1, 2]) {
     let open = ids.map((_, i) => 20 + i * 3 + b);
     for (const pid of ids) await run('insert into kk_stock (branch_id, product_id, price) values (?,?,?)', b, pid, products[pid - 1].price);
-    for (let d = -5; d <= -1; d++) {
+    for (let d = -5; d <= (b === 2 ? -3 : -1); d++) { // Quận 3 quên chốt 2 ngày gần nhất: để thử chốt bù
       const day = addDays(today, d), ck = Number((await run("insert into kk_checks (branch_id, date, status, closed_at) values (?,?,'chot',?)", b, day, day + 'T15:00:00.000Z')).lastInsertRowid);
       for (const [i, pid] of ids.entries()) { const inn = (k + i) % 3 === 0 ? 10 + i : 0, used = 3 + (k * 7 + i * 5) % 9, act = Math.max(0, open[i] + inn - used), real = open[i] + inn - act;
         await run('insert into kk_closes (check_id, branch_id, date, product_id, open_qty, in_qty, huy_qty, actual_qty, used_qty, price) values (?,?,?,?,?,?,0,?,?,?)', ck, b, day, pid, open[i], inn, act, real, products[i].price); open[i] = act; k++; }

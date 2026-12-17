@@ -150,22 +150,26 @@ async function canNhap(el, signal) {
 }
 
 // ================= KIỂM KHO =================
-let kDate = '';
+let kDate = ''; // ngày đang xem (trống là hôm nay); quản lý, leader, tổng chọn được ngày cũ
+const checkUrl = () => '/api/check' + (kDate ? '?date=' + kDate : '');
 async function kiemKho(el, signal) {
   if (multi() && (localStorage.getItem('nv-branch') || 'all') === 'all') {
     el.innerHTML = `<div class="page-head"><div><h1>Kiểm kho cuối ngày</h1></div></div><div class="card empty">Hãy chọn một chi nhánh ở thanh <b>Chi nhánh</b> phía trên để xem phiếu kiểm kho.</div>`;
     return;
   }
-  const [past, d] = await Promise.all([
-    me.mgr ? api('/api/check/history', { signal }).catch(e => { if (e?.name === 'AbortError') throw e; return []; }) : [],
-    api('/api/check' + (kDate ? '?date=' + kDate : ''), { signal }),
-  ]), done = d.status === 'chot', edit = canWrite() && !done, mgr = me.mgr, vals = new Map(d.lines.map(l => [l.product_id, l.actual]));
+  const soft = p => p.catch(e => { if (e?.name === 'AbortError') throw e; return null; });
+  const [past, missed, d] = await Promise.all([
+    me.mgr ? soft(api('/api/check/history', { signal })).then(r => r || []) : [],
+    me.mgr ? soft(api('/api/check/missed', { signal })).then(r => r?.days || []) : [],
+    api(checkUrl(), { signal }),
+  ]), done = d.status === 'chot', edit = (kDate ? me.mgr : canWrite()) && !done, bu = !!d.retro, mgr = me.mgr, vals = new Map(d.lines.map(l => [l.product_id, l.actual]));
   const counted = () => [...vals.values()].filter(v => v !== null && v !== '').length;
   el.innerHTML = `<div class="page-head"><div><h1>Kiểm kho cuối ngày</h1><div class="upd">${dow(d.date)} ${dmyFull(d.date)} · ${done ? `đã chốt lúc ${hm(d.closed_at)} bởi ${esc(d.closed_by)}` : 'đếm số thực tế từng mặt hàng, hết hàng thì nhập 0. Nhiều người cùng đếm được: bấm Lưu nháp thì người khác thấy'}</div></div>
-    <div class="row" style="flex:0 0 auto">${past.length ? `<select id="kd" aria-label="Chọn ngày kiểm"><option value="">Hôm nay</option>${[...new Set(past.map(x => x.date))].filter(x => x !== today()).map(x => `<option value="${x}" ${x === kDate ? 'selected' : ''}>${dow(x)} ${dmyFull(x)}</option>`).join('')}</select>` : ''}${done && canWrite() && mgr && d.date === past[0]?.date ? `<button id="reopen">${ic('undo')} Mở lại phiếu</button>` : ''}${edit ? `<button id="save">Lưu nháp</button><button class="primary" id="close">${ic('checkc')} Chốt kiểm kho</button>` : ''}${done && mgr ? `<button id="xl">Xuất Excel</button>` : ''}</div></div>${viewOnly()}
+    <div class="row" style="flex:0 0 auto">${past.length || missed.length ? `<select id="kd" aria-label="Chọn ngày kiểm"><option value="">Hôm nay</option>${missed.map(x => `<option value="${x}" ${x === kDate ? 'selected' : ''}>${dow(x)} ${dmyFull(x)} · chưa chốt</option>`).join('')}${[...new Set(past.map(x => x.date))].filter(x => x !== today()).map(x => `<option value="${x}" ${x === kDate ? 'selected' : ''}>${dow(x)} ${dmyFull(x)}</option>`).join('')}</select>` : ''}${done && mgr && d.date === past[0]?.date ? `<button id="reopen">${ic('undo')} Mở lại phiếu</button>` : ''}${edit ? `<button id="save">Lưu nháp</button><button class="primary" id="close">${ic('checkc')} Chốt kiểm kho</button>` : ''}${done && mgr ? `<button id="xl">Xuất Excel</button>` : ''}</div></div>${mgr && kDate ? '' : viewOnly()}
+    ${bu && edit ? `<div class="notice">${ic('alert')} Chốt bù ngày ${dmyFull(d.date)}: nhập số đếm thực tế lúc cuối ngày đó. Phiếu nhập, hủy làm sau ngày này vẫn được giữ cho các ngày sau. Chốt bù từ ngày cũ nhất trước.</div>` : ''}
     ${edit ? `<p class="muted" id="prog"></p>` : ''}${done ? '' : ''}
     ${d.lines.length ? (done && mgr ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Tồn đầu</th><th class="num">Nhập</th><th class="num">Hủy</th><th class="num">Thực tế</th><th class="num">Xuất dùng</th><th class="num">Giá trị dùng</th></tr></thead>
-      <tbody>${grouped_(d.lines, l => `<tr><td><b>${esc(l.name)}</b></td><td class="num">${num(l.open)}</td><td class="num">${num(l.in)}</td><td class="num">${num(l.huy)}</td><td class="num">${num(l.actual)} ${esc(l.unit)}</td><td class="num ${l.used < 0 ? 'diff neg' : ''}"><b>${num(l.used)}</b></td><td class="num">${vnd(l.used_value)}${canFix() ? ` <button class="sm" data-fix="${l.product_id}" aria-label="Sửa số đếm ${esc(l.name)}">${ic('pencil')}</button>` : ''}</td></tr>`, c => `<tr class="cat"><td colspan="7">${esc(c)}</td></tr>`)}</tbody>
+      <tbody>${grouped_(d.lines, l => `<tr><td><b>${esc(l.name)}</b></td><td class="num">${num(l.open)}</td><td class="num">${num(l.in)}</td><td class="num">${num(l.huy)}</td><td class="num">${num(l.actual)} ${esc(l.unit)}</td><td class="num ${l.used < 0 ? 'diff neg' : ''}"><b>${num(l.used)}</b></td><td class="num">${vnd(l.used_value)}${mgr ? ` <button class="sm" data-fix="${l.product_id}" aria-label="Sửa số đếm ${esc(l.name)}">${ic('pencil')}</button>` : ''}</td></tr>`, c => `<tr class="cat"><td colspan="7">${esc(c)}</td></tr>`)}</tbody>
       <tfoot><tr><th colspan="8">Tổng giá trị xuất dùng</th><th class="num">${vnd(d.lines.reduce((s, l) => s + l.used_value, 0))}</th></tr></tfoot></table></div></div>`
       : grouped_(d.lines, l => `<div class="cnt ${done || vals.get(l.product_id) !== null ? 'done' : ''}" data-p="${l.product_id}"><div><div class="nm">${esc(l.name)}</div><div class="sub">${esc(l.code)} · đơn vị ${esc(l.unit)}${l.min ? ` · tồn min ${num(l.min)}` : ''}${mgr && !done ? ` · sổ sách ${num(l.book)}` : ''}</div></div>
         <input type="number" step="any" min="0" inputmode="decimal" placeholder="Thực tế" value="${l.actual ?? ''}" ${edit ? '' : 'disabled'} aria-label="Số đếm ${esc(l.name)}"><div class="diff" hidden></div></div>`, c => `<h3 class="cat">${esc(c)}</h3>`)) : '<div class="card empty">Kho chưa có hàng nào. Hãy nhập hàng trước.</div>'}`;
@@ -181,15 +185,15 @@ async function kiemKho(el, signal) {
   const saved = new Map(vals), dirty = pid => vals.get(pid) !== saved.get(pid), mark = $('#prog', el);
   let gen = 0;
   const sync = async () => {
-    const g = gen, n = await api('/api/check'); if (g !== gen || !mark.isConnected) return;
-    if (n.status === 'chot') { toast('Phiếu kiểm hôm nay đã được chốt'); return kiemKho(el); }
+    const g = gen, n = await api(checkUrl()); if (g !== gen || !mark.isConnected) return;
+    if (n.status === 'chot') { toast('Phiếu kiểm này đã được chốt'); return kiemKho(el); }
     for (const l of n.lines) { const row = $(`.cnt[data-p="${l.product_id}"]`, el), inp = row && $('input', row); if (!inp || inp === document.activeElement) continue;
       const mine = dirty(l.product_id); saved.set(l.product_id, l.actual);
       if (!mine && vals.get(l.product_id) !== l.actual) { inp.value = l.actual ?? ''; inp.oninput(); } }
   };
   const save = async () => {
     const lines = [...vals.keys()].filter(dirty).map(pid => ({ product_id: pid, actual: vals.get(pid) }));
-    if (lines.length) { await post('/api/check/save', { lines }); gen++; for (const l of lines) saved.set(l.product_id, l.actual); }
+    if (lines.length) { await post('/api/check/save', { date: kDate || undefined, lines }); gen++; for (const l of lines) saved.set(l.product_id, l.actual); }
     await sync();
   };
   const timer = setInterval(() => { if (!mark.isConnected) return clearInterval(timer); if (!document.hidden) sync().catch(() => {}); }, 10000);
@@ -199,7 +203,7 @@ async function kiemKho(el, signal) {
       if (mgr && v !== null) { const x = Math.round((l.book - v) * 1000) / 1000; df.hidden = false; df.className = 'diff ' + (x < 0 ? 'neg' : ''); df.textContent = x >= 0 ? `Xuất dùng ${num(x)} ${l.unit}` : `Thừa ${num(-x)} ${l.unit} so với sổ sách`; if (lowMsg) df.innerHTML += ' · ' + lowMsg; } else if (lowMsg) { df.hidden = false; df.className = 'diff neg'; df.innerHTML = lowMsg; } else df.hidden = true; refresh(); }; if (inp.value) inp.oninput(); });
   refresh();
   $('#save', el).onclick = safe(async () => { await save(); toast('Đã lưu nháp'); });
-  $('#close', el).onclick = safe(async () => { await save(); if (!(await confirmBox('Chốt kiểm kho hôm nay? Sau khi chốt nhân viên không sửa được nữa.'))) return; const r = await post('/api/check/close'); toast('Đã chốt kiểm kho'); if (r.low?.length) { const dl = modal(`<h2>${gi('alert')} Cần nhập hàng</h2><p class="muted">${r.low.length} mặt hàng đang dưới tồn min:</p>${lowTable(r.low)}<div class="row" style="margin-top:14px"><button type="button" data-close>Đã biết</button><a class="primary" href="#/can-nhap" data-close style="text-align:center;padding:12px;border-radius:14px;color:#fff">Xem danh sách cần nhập</a></div>`); dl.querySelector('a').onclick = () => dl.close(); } kiemKho(el); });
+  $('#close', el).onclick = safe(async () => { await save(); if (!(await confirmBox(kDate ? `Chốt bù kiểm kho ngày ${dmyFull(kDate)}?` : 'Chốt kiểm kho hôm nay? Sau khi chốt nhân viên không sửa được nữa.'))) return; const r = await post('/api/check/close', { date: kDate || undefined }); toast('Đã chốt kiểm kho'); if (r.low?.length) { const dl = modal(`<h2>${gi('alert')} Cần nhập hàng</h2><p class="muted">${r.low.length} mặt hàng đang dưới tồn min:</p>${lowTable(r.low)}<div class="row" style="margin-top:14px"><button type="button" data-close>Đã biết</button><a class="primary" href="#/can-nhap" data-close style="text-align:center;padding:12px;border-radius:14px;color:#fff">Xem danh sách cần nhập</a></div>`); dl.querySelector('a').onclick = () => dl.close(); } kiemKho(el); });
 }
 
 // ================= TỒN KHO =================

@@ -6,13 +6,13 @@ import { seedDemo } from '../src/cloud/demo-data.js';
 
 const SEC = 'sec';
 async function boot() {
-  const { server, db } = await createCloudApp({ seed: seedDemo, syncSecret: SEC });
+  const { server, db, pg } = await createCloudApp({ seed: seedDemo, syncSecret: SEC });
   await new Promise(r => server.listen(0, r));
   const base = `http://localhost:${server.address().port}`;
   const client = () => { let cookie = ''; return async (method, p, body, headers = {}) => { const res = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json', cookie, ...headers }, body: body ? JSON.stringify(body) : undefined }); const sc = res.headers.get('set-cookie'); if (sc) cookie = sc.split(';')[0]; return { status: res.status, data: await res.json().catch(() => ({})) }; }; };
   const as = async u => { const c = client(); await c('POST', '/api/auth/login', { username: u, password: 'demo1234' }); return c; };
   const raw = (p, body, secret = SEC) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': secret }, body: JSON.stringify(body) });
-  return { as, raw, close: () => { server.closeAllConnections(); server.close(); db.close(); } };
+  return { as, raw, sql: q => pg.exec(q), close: () => { server.closeAllConnections(); server.close(); db.close(); } };
 }
 const today = new Date(Date.now() + 7 * 3600e3).toISOString().slice(0, 10);
 const mkBill = (b, code, items = [{ code: 'BC01', name: 'Ba chỉ bò Mỹ', unit: 'kg', qty: 5, price: 300000 }]) => { const bill = { code, branch_id: b, date: today, items }; return JSON.stringify({ ...bill, sig: signBill(SEC, bill) }); };
@@ -297,5 +297,40 @@ test('chống gửi trùng đồng thời (receipts/scan) và gom dòng trùng S
     const res = await Promise.all([0, 1, 2, 3].map(() => nv('POST', '/api/receipts/scan', { text: qr })));
     const statuses = res.map(r => r.status).sort((a, b) => a - b);
     assert.deepEqual(statuses, [200, 409, 409, 409]);
+  } finally { s.close(); }
+});
+
+test('chốt bù ngày quên chốt: quản lý, leader, tổng làm được, nhân viên không; nhập hàng sau ngày đó giữ cho hôm nay', async () => {
+  const s = await boot(); try {
+    await s.raw('/internal/sync', { branches: [{ id: 3, name: 'Q7' }], account: { username: 'ql3', name: 'QL Q7', role: 'quanly', branch_id: 3, password: 'demo1234' } });
+    const m = await s.as('ql3'), nv = await s.as('nv1'), tong = await s.as('admin'), ql1 = await s.as('ql1'), T = { 'x-branch': '3' };
+    const vn = k => new Date(Date.now() + 7 * 3600e3 - k * 86400e3).toISOString().slice(0, 10), d3 = vn(3), d2 = vn(2), yday = vn(1);
+    assert.deepEqual((await ql1('GET', '/api/check/missed')).data.days, []); // Q1 đã chốt tới hôm qua
+    assert.equal((await nv('GET', '/api/check/missed')).status, 403);
+    const rows = (await m('GET', '/api/opening')).data.rows, [p0, p1] = rows.map(r => r.product_id);
+    await m('POST', '/api/opening', { items: [{ product_id: p0, qty: 10, price: 1000 }, { product_id: p1, qty: 4, price: 500 }] });
+    assert.deepEqual((await m('GET', '/api/check/missed')).data.days, []); // chưa chốt lần nào thì chưa có ngày để chốt bù
+    await s.sql(`insert into kk_checks (branch_id, date, status, closed_at) values (3, '${d3}', 'chot', '${d3}T16:00:00.000Z')`); // coi như đã chốt cách đây 3 ngày, 2 ngày sau quên
+    assert.deepEqual((await m('GET', '/api/check/missed')).data.days, [d2, yday]);
+    assert.equal((await m('GET', `/api/check?date=${yday}`)).status, 409); // phải chốt ngày cũ nhất trước
+    const v = (await m('GET', `/api/check?date=${d2}`)).data; assert.equal(v.retro, true); assert.equal(v.lines.length, 2);
+    assert.equal((await nv('POST', '/api/check/close', { date: d2 })).status, 403);
+    await m('POST', '/api/receipts', { items: [{ product_id: p0, qty: 5, price: 1000 }] }); // nhập hôm nay, sau ngày cần chốt bù
+    assert.equal((await m('GET', `/api/check?date=${d2}`)).data.lines.find(l => l.product_id === p0).book, 10); // sổ sách ngày đó chưa có lô nhập hôm nay
+    assert.equal((await m('POST', '/api/check/close', { date: d2 })).status, 400); // chưa có số đếm
+    assert.equal((await tong('POST', '/api/check/save', { date: d2, lines: [{ product_id: p0, actual: 8 }] }, T)).status, 200); // tổng nhập số đếm cho chi nhánh đang chọn
+    assert.equal((await m('POST', '/api/check/close', { date: d2 })).status, 400); // còn thiếu hàng 2
+    await m('POST', '/api/check/save', { date: d2, lines: [{ product_id: p1, actual: 4 }] });
+    assert.equal((await m('POST', '/api/check/close', { date: d2 })).status, 200);
+    const stock = async () => (await m('GET', '/api/stock')).data.rows.find(r => r.product_id === p0).qty, used = async (d, p) => (await m('GET', `/api/report/usage?from=${d}&to=${d}`)).data.rows.find(r => r.product_id === p).used;
+    assert.equal(await used(d2, p0), 2); assert.equal(await stock(), 13); // 8 đếm được + 5 mới nhập hôm nay
+    assert.deepEqual((await m('GET', '/api/check/missed')).data.days, [yday]);
+    await tong('POST', '/api/check/save', { date: yday, lines: [{ product_id: p0, actual: 7 }, { product_id: p1, actual: 4 }] }, T);
+    assert.equal((await tong('POST', '/api/check/close', { date: yday }, T)).status, 200);
+    assert.equal(await used(yday, p0), 1); assert.equal(await stock(), 12); assert.deepEqual((await m('GET', '/api/check/missed')).data.days, []);
+    // tổng sửa số đã chốt của ngày cũ: xuất dùng ngày đó và tồn đầu ngày kế tiếp tính lại
+    assert.equal((await tong('POST', '/api/check/edit', { date: d2, product_id: p0, actual: 9 }, T)).status, 200);
+    assert.equal(await used(d2, p0), 1); assert.equal(await used(yday, p0), 2); assert.equal(await stock(), 12);
+    assert.ok((await m('GET', '/api/audit')).data.some(a => a.what.includes('Chốt bù')));
   } finally { s.close(); }
 });
