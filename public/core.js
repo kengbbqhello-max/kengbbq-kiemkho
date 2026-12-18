@@ -28,12 +28,111 @@ export const STATUS = { cho: 'Chờ duyệt', duyet: 'Đã duyệt', tu_choi: 'T
 export const statusBadge = s => `<span class="badge ${s === 'duyet' ? 'ok' : s === 'tu_choi' ? 'bad' : 'warn'}">${STATUS[s] || s}</span>`;
 export const PAY = { ca: 'Theo ca', gio: 'Theo giờ', thang: 'Lương tháng' };
 
+// ---------- Client SWR (sessionStorage) & Prefetch ----------
+const SWR_PFX = 'swr:v1:';
+const SWR_NO_CACHE = /^\/api\/(auth\/|backup|check($|\?)|clock|products\/lookup\/)/;
+const swrInflight = new Map(), mutateHooks = new Set();
+let swrUid = '', swrPrefetchBusy = 0;
+
+export const setSwrUser = id => { swrUid = id == null ? '' : String(id); };
+export const onMutate = fn => { mutateHooks.add(fn); return () => mutateHooks.delete(fn); };
+const swrKeyOf = path => {
+  const uid = swrUid || ctx.user?.id || (() => { try { return JSON.parse(sessionStorage.getItem('me:v1') || 'null')?.user?.id || ''; } catch { return ''; } })() || '0';
+  const br = localStorage.getItem('nv-branch') || 'all';
+  return `${SWR_PFX}${uid}:${br}:${path}`;
+};
+const swrRead = key => {
+  try { const raw = sessionStorage.getItem(key); return raw ? JSON.parse(raw) : null; } catch { return null; }
+};
+const swrWrite = (key, data) => {
+  try {
+    const raw = JSON.stringify({ t: Date.now(), d: data });
+    if (raw.length > 250_000) return;
+    try { sessionStorage.setItem(key, raw); }
+    catch {
+      const entries = [];
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i);
+        if (k?.startsWith(SWR_PFX)) entries.push([k, swrRead(k)?.t || 0]);
+      }
+      entries.sort((a, b) => a[1] - b[1]);
+      for (const [k] of entries.slice(0, Math.max(1, Math.ceil(entries.length / 2)))) sessionStorage.removeItem(k);
+      try { sessionStorage.setItem(key, raw); } catch {}
+    }
+  } catch {}
+};
+export function clearSwrCache() {
+  swrInflight.clear();
+  try {
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const k = sessionStorage.key(i);
+      if (k?.startsWith(SWR_PFX)) sessionStorage.removeItem(k);
+    }
+  } catch {}
+  try { Object.keys(localStorage).filter(k => k.startsWith('swr:') || k.startsWith('kk:ov:')).forEach(k => localStorage.removeItem(k)); } catch {}
+  for (const fn of mutateHooks) { try { fn(); } catch {} }
+}
+export function clearAllClientCache() {
+  clearSwrCache();
+  try { sessionStorage.removeItem('me:v1'); sessionStorage.removeItem('alerts:v1'); } catch {}
+}
+const canPrefetch = () => {
+  const c = navigator.connection;
+  return !(c && (c.saveData || c.effectiveType === '2g' || c.effectiveType === 'slow-2g'));
+};
+export async function swrGet(path, { ttlMs = 300e3, freshMs = 0, signal, onData } = {}) {
+  if (SWR_NO_CACHE.test(path)) {
+    const d = await api(path, { signal });
+    onData?.(d, false);
+    return d;
+  }
+  const key = swrKeyOf(path), hit = swrRead(key), age = hit ? Date.now() - (hit.t || 0) : Infinity;
+  if (hit && age < ttlMs) {
+    if (freshMs > 0 && age < freshMs) { onData?.(hit.d, false); return hit.d; }
+    onData?.(hit.d, true);
+  }
+  let p = swrInflight.get(key);
+  if (!p) {
+    p = api(path, { signal }).then(d => { swrWrite(key, d); return d; }).finally(() => swrInflight.delete(key));
+    swrInflight.set(key, p);
+  }
+  const fresh = await p;
+  if (!signal?.aborted) onData?.(fresh, false);
+  return fresh;
+}
+export function swrPrefetch(path, { freshMs = 10_000 } = {}) {
+  if (!path || SWR_NO_CACHE.test(path) || !canPrefetch() || swrPrefetchBusy >= 2) return;
+  const key = swrKeyOf(path), hit = swrRead(key);
+  if ((hit && Date.now() - (hit.t || 0) < freshMs) || swrInflight.has(key)) return;
+  swrPrefetchBusy++;
+  const p = api(path).then(d => { swrWrite(key, d); return d; }).catch(() => {}).finally(() => { swrInflight.delete(key); swrPrefetchBusy = Math.max(0, swrPrefetchBusy - 1); });
+  swrInflight.set(key, p);
+}
+export function bindNavPrefetch(resolver) {
+  let hoverT = 0;
+  const run = a => {
+    if (!a || !canPrefetch()) return;
+    const spec = resolver(a);
+    if (!spec) return;
+    for (const imp of (spec.imports || [])) { try { Promise.resolve(imp()).catch(() => {}); } catch {} }
+    for (const u of (spec.apis || [])) swrPrefetch(u);
+  };
+  const match = t => t?.closest?.('.side a[data-id], .tabbar a[data-id], dialog.sheet a[data-id]');
+  document.addEventListener('pointerenter', e => {
+    const a = match(e.target); if (!a) return;
+    clearTimeout(hoverT); hoverT = setTimeout(() => run(a), 65);
+  }, true);
+  document.addEventListener('pointerleave', e => { if (match(e.target)) clearTimeout(hoverT); }, true);
+  document.addEventListener('touchstart', e => { const a = match(e.target); if (a) run(a); }, { passive: true, capture: true });
+}
+
 export async function api(path, { method = 'GET', body, signal } = {}) {
   const branch = localStorage.getItem('nv-branch'); // quản lý tất cả chi nhánh: chi nhánh đang chọn
   const res = await fetch(path, { method, signal, headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(branch ? { 'X-Branch': branch } : {}) }, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && !path.startsWith('/api/auth/')) { try { sessionStorage.removeItem('me:v1'); } catch {} location.reload(); throw Object.assign(new Error('Vui lòng đăng nhập'), { status: 401 }); }
+  if (res.status === 401 && !path.startsWith('/api/auth/')) { clearAllClientCache(); location.reload(); throw Object.assign(new Error('Vui lòng đăng nhập'), { status: 401 }); }
   if (!res.ok) throw Object.assign(new Error(data.error || 'Có lỗi xảy ra'), { status: res.status });
+  if (method !== 'GET' && method !== 'HEAD') clearSwrCache();
   return data;
 }
 export const post = (path, body) => api(path, { method: 'POST', body: body || {} });

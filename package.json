@@ -12,7 +12,7 @@
     "start": "node server.js",
     "demo": "node server.js --demo",
     "test": "node --test test/",
-    "test:cloud": "node --test test/cloud-kk.test.js test/cloud-sso.test.js test/cloud-summary.test.js test/pg-tx.test.js test/build-integrity.test.js test/safe.test.js test/goi-b.test.js",
+    "test:cloud": "node --test test/cloud-kk.test.js test/cloud-sso.test.js test/cloud-summary.test.js test/pg-tx.test.js test/build-integrity.test.js test/safe.test.js test/goi-b.test.js test/perf-cum2.test.js",
     "demo:cloud": "node demo-cloud.mjs",
     "build": "node build.mjs"
   },

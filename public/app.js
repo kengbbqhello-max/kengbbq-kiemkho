@@ -1,5 +1,5 @@
 // KIỂM KHO CN (Kẻng BBQ): nhập hàng, kiểm kho cuối ngày, tồn kho, xuất dùng, hủy hàng. Giao diện dùng chung bộ style của Kẻng.
-import { $, $$, api, post, esc, vnd, num, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T } from '/core.js';
+import { $, $$, api, post, esc, vnd, num, today, addDays, dmy, dmyFull, dow, toast, safe, modal, confirmBox, ic, gi, initials, download, XLSX_T, swrGet, clearSwrCache, clearAllClientCache, setSwrUser, bindNavPrefetch } from '/core.js';
 
 const xlsx = async (file, sheets) => { const { buildXlsx } = await import('/xlsx-lite.js'); download(new Blob([buildXlsx(sheets)], { type: XLSX_T }), file); };
 
@@ -20,8 +20,10 @@ const opts = (list, sel) => list.map(p => `<option value="${p.id ?? p.product_id
 
 // ================= TỔNG QUAN =================
 async function tongQuan(el, signal) {
-  const mgr = me.chain, swrKey = 'swr:kk:' + me.user.id + ':' + (localStorage.getItem('nv-branch') || 'all');
+  const mgr = me.chain;
+  let lastD = null, lastLow = null;
   const paint = (d, low) => {
+    if (!d || !low) return;
     const card = b => `<div class="card"><h2>${gi('store')} ${esc(b.name)}</h2>
       <ul class="list"><li><div><b>Kiểm kho hôm nay</b></div><span class="badge ${b.check === 'chot' ? 'ok' : 'warn'}">${b.check === 'chot' ? 'Đã chốt' : 'Chưa chốt'}</span></li>
       <li><div><b>Phiếu nhập hôm nay</b></div><b>${b.receipts_today}</b></li>
@@ -35,10 +37,10 @@ async function tongQuan(el, signal) {
       ${lowCard(low)}
       <div class="grid2">${d.branches.map(card).join('') || '<div class="card empty">Chưa có chi nhánh nào. Hãy tạo chi nhánh ở KẺNG BBQ TỔNG.</div>'}</div>`;
   };
-  try { const cached = JSON.parse(localStorage.getItem(swrKey) || 'null'); if (cached?.d && cached?.low) paint(cached.d, cached.low); } catch {}
-  const [d, low] = await Promise.all([api('/api/overview', { signal }), api('/api/low', { signal })]);
-  try { localStorage.setItem(swrKey, JSON.stringify({ d, low })); } catch {}
-  paint(d, low);
+  await Promise.all([
+    swrGet('/api/overview', { freshMs: 10_000, signal, onData: d => { lastD = d; paint(lastD, lastLow); } }),
+    swrGet('/api/low', { freshMs: 10_000, signal, onData: low => { lastLow = low; paint(lastD, lastLow); } }),
+  ]);
 }
 const lowTable = list => `<div class="table-wrap"><table><thead><tr>${new Set(list.map(x => x.branch_id)).size > 1 ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th></tr></thead><tbody>${list.map(x => `<tr>${new Set(list.map(y => y.branch_id)).size > 1 ? `<td>${esc(x.branch)}</td>` : ''}<td><b>${esc(x.name)}</b></td><td class="num">${num(x.qty)} ${esc(x.unit)}</td><td class="num">${num(x.min)}</td></tr>`).join('')}</tbody></table></div>`;
 const lowCard = list => list.length ? `<div class="card" style="border-color:rgba(192,86,42,.6)"><h2>${gi('alert')} Cần nhập hàng (${list.length} mặt hàng dưới tồn min)</h2>${lowTable(list)}<p style="margin:10px 0 0"><a href="#/can-nhap">Xem danh sách cần nhập, chia theo nguồn</a></p></div>` : '';
@@ -335,10 +337,10 @@ const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQ
   { id: 'huy-hang', label: 'Hủy hàng', icon: 'alert', fn: huyHang }, { id: 'ton-kho', label: 'Tồn kho', icon: 'box', fn: tonKho, mgr: true }, { id: 'xuat-dung', label: 'Xuất dùng', icon: 'table', fn: xuatDung, mgr: true }, { id: 'san-pham', label: 'Sản phẩm', icon: 'tag', fn: sanPham, mgr: true }, { id: 'ton-dau', label: 'Tồn đầu kỳ', icon: 'box', fn: tonDau, mgr: true, hidden: true }, { id: 'lich-su', label: 'Lịch sử sửa', icon: 'table', fn: lichSu, mgr: true, hidden: true }];
 
 const clearCache = () => {
-  try { sessionStorage.removeItem('me:v1'); } catch {}
-  try { Object.keys(localStorage).filter(k => k.startsWith('swr:') || k.startsWith('kk:ov:')).forEach(k => localStorage.removeItem(k)); } catch {}
+  clearAllClientCache();
 };
 const authSig = d => d ? JSON.stringify({ u: d.user, c: d.chain, m: d.mgr, d: d.demo, b: d.branches }) : '';
+let navPrefetchBound = false;
 
 async function boot() {
   let cached = null;
@@ -346,6 +348,20 @@ async function boot() {
   let booted = false, routeFn = null, routeSeq = 0, routeAc = null;
   const mount = data => {
     Object.assign(me, { user: data.user, chain: data.chain, mgr: data.mgr, demo: data.demo, branches: data.branches });
+    setSwrUser(me.user?.id);
+    if (!navPrefetchBound) {
+      navPrefetchBound = true;
+      bindNavPrefetch(a => {
+        const id = a.dataset.id, t = today();
+        if (id === 'tong-quan') return { apis: ['/api/overview', '/api/low'] };
+        if (id === 'can-nhap') return { apis: ['/api/low'] };
+        if (id === 'ton-kho') return { apis: ['/api/stock'] };
+        if (id === 'san-pham') return { apis: ['/api/products', '/api/categories'] };
+        if (id === 'huy-hang') return { apis: ['/api/waste'] };
+        if (id === 'nhap-hang') return { apis: [`/api/receipts?from=${addDays(t, -13)}&to=${t}`] };
+        if (id === 'xuat-dung') return { apis: [`/api/report/usage?from=${addDays(t, -6)}&to=${t}`] };
+      });
+    }
     const items = ITEMS.filter(i => !i.mgr || me.mgr), ids = new Set(items.map(i => i.id)), tabs = items.slice(0, 4), menu = items.filter(i => !i.hidden), noMore = menu.length <= 4, roleLabel = me.chain ? 'TỔNG' : ROLE[me.user.role];
     const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
     const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
@@ -359,7 +375,7 @@ async function boot() {
     if (multi()) { const cur = localStorage.getItem('nv-branch') || 'all';
       bar.innerHTML = `<label class="bb-label" for="branchSel">${gi('store')} Chi nhánh</label><select id="branchSel" aria-label="Chọn chi nhánh"><option value="all">Cả chuỗi</option>${me.branches.map(b => `<option value="${b.id}" ${String(b.id) === cur ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select>`;
       if (!me.branches.some(b => String(b.id) === cur)) localStorage.setItem('nv-branch', 'all');
-      $('#branchSel').onchange = e => { localStorage.setItem('nv-branch', e.target.value); routeFn(); };
+      $('#branchSel').onchange = e => { clearSwrCache(); localStorage.setItem('nv-branch', e.target.value); routeFn(); };
     } else bar.innerHTML = `<span class="bb-label">${gi('store')} <b>${esc(me.branches[0]?.name || 'Chưa có chi nhánh')}</b></span>`;
     document.body.onclick = safe(async e => {
       const t = e.target.closest('[data-pw],[data-logout],[data-more],[data-close]'); if (!t) return;

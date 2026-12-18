@@ -10,6 +10,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { kkSummary } from './summary.js';
 import { verifySsoWeb, ssoFail } from './sso.js';
 import { edgeCacheJson } from './pg.js';
+import { signSession, verifySession, markRevoked, cookieStr } from './session-cookie.js';
 
 
 // ---------- tiện ích ----------
@@ -33,7 +34,10 @@ export const SOLUTIONS = { huy: 'Hủy bỏ', doitra: 'Đổi trả nhà cung c�
 export const signBill = (secret, b) => crypto.createHmac('sha256', secret).update([b.code, b.branch_id, b.date, ...b.items.map(i => `${i.code}:${i.qty}:${i.price}`)].join('|')).digest('hex');
 const sameSecret = (got, want) => { const a = Buffer.from(String(got || '')), b = Buffer.from(String(want || '')); return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b); };
 
-export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn = fetch } = {}) {
+export function createApp({ demo = false, syncSecret = '', sessionSecret = '', khoUrl = '', fetchFn = null, directPg = false } = {}) {
+  const scSecret = sessionSecret || syncSecret;
+  const SC_SCOPE = 'kk';
+  const doFetch = fetchFn || fetch;
   const als = new AsyncLocalStorage(), cur = () => als.getStore().db;
   const q = (sql, ...a) => cur().all(sql, ...a), q1 = (sql, ...a) => cur().get(sql, ...a);
   const ID_TABLES = new Set(['kk_users', 'kk_products', 'kk_receipts', 'kk_checks', 'kk_waste']);
@@ -51,17 +55,37 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
 
   // ---------- phiên đăng nhập, quyền ----------
   const parseCookie = h => Object.fromEntries(String(h || '').split(';').map(s => s.trim().split('=')).filter(x => x[0]).map(([k, ...v]) => [k, v.join('=')]));
-  const userFrom = async req => { const t = parseCookie(req.headers.cookie).sid_kk; return t ? await q1('select u.* from kk_sessions s join kk_users u on u.id = s.user_id where s.token = ? and u.active = 1', t) : null; };
+  const slimUser = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: u.branch_id ?? null });
+  const userFrom = async (req, { forceDb = false, hdr = null } = {}) => {
+    const ck = parseCookie(req.headers.cookie), t = ck.sid_kk, sc = ck.sc_kk;
+    if (!t) return null;
+    if (!forceDb && scSecret && sc) {
+      const cached = await verifySession(scSecret, SC_SCOPE, t, sc);
+      if (cached) return cached;
+    }
+    const u = await q1('select u.* from kk_sessions s join kk_users u on u.id = s.user_id where s.token = ? and u.active = 1', t);
+    if (u && scSecret && hdr) {
+      const sv = await signSession(scSecret, SC_SCOPE, t, slimUser(u), 180);
+      if (sv) {
+        hdr.append('Set-Cookie', `sid_kk=${t}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`);
+        hdr.append('Set-Cookie', cookieStr('sc_kk', sv, { maxAge: 180 }));
+      }
+    } else if (!u && sc && hdr) {
+      hdr.append('Set-Cookie', cookieStr('sc_kk', '', { maxAge: 0 }));
+    }
+    return u;
+  };
   const pub = u => ({ id: u.id, username: u.username, name: u.name, role: u.role, branch_id: u.branch_id ?? null });
   const activeBranches = async () => await q('select id, name, address from kk_branches where active = 1 order by id');
   const isChain = u => !u.branch_id && u.role === 'quanly';
   const isMgr = u => u.role !== 'nhanvien'; // quản lý, leader và tổng: xem giá, báo cáo, duyệt
   const needMgr = u => { if (!isMgr(u)) throw bad('Chỉ quản lý và leader được làm việc này', 403); };
-  const scopeIds = async (user, req, query) => {
-    const all = (await activeBranches()).map(b => b.id); if (user.branch_id) return all.includes(user.branch_id) ? [user.branch_id] : [];
+  const scopeFrom = (branches, user, req, query) => {
+    const all = branches.map(b => b.id); if (user.branch_id) return all.includes(user.branch_id) ? [user.branch_id] : [];
     const pick = String(req.headers['x-branch'] || query.branch || 'all'); if (pick === 'all') return all;
     const id = Number(pick); if (!all.includes(id)) throw bad('Chi nhánh không hợp lệ'); return [id];
   };
+  const scopeIds = async (user, req, query) => scopeFrom(await activeBranches(), user, req, query);
   const writeBranch = async user => { if (!user.branch_id || !await q1('select 1 from kk_branches where id = ? and active = 1', user.branch_id)) throw bad('Tài khoản tổng chỉ xem, hãy đăng nhập tài khoản của chi nhánh để thao tác', 403); return user.branch_id; };
   const inList = ids => ids.length ? ids.join(',') : '0';
   const visible = async (branchId, id) => await q1('select * from kk_products where id = ? and active = 1 and (branch_id is null or branch_id = ?)', id, branchId);
@@ -77,17 +101,34 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   }
   const productOut = (p, mgr) => ({ id: p.id, code: p.code, name: p.name, unit: p.unit, category: p.category, barcode: p.barcode, market: !!p.market, source: p.source, own: p.branch_id != null, ...(mgr ? { price: p.price } : {}) });
   const minMap = async ids => new Map((await q(`select * from kk_min_stock where branch_id in (${inList(ids)})`)).map(m => [m.branch_id + ':' + m.product_id, m.min_qty]));
-  // Hàng đang dưới tồn min (so với tồn hiện tại sau kiểm kho và nhập hàng). Hàng chưa từng nhập coi như tồn 0.
-  async function lowItems(ids) {
-    const br = await activeBranches();
-    return (await q(`select m.*, p.code, p.name, p.unit, p.category, p.branch_id pb, (select open_qty + in_qty - huy_qty from kk_stock s where s.branch_id = m.branch_id and s.product_id = m.product_id) cur, (select qty from kk_buy_plan bp where bp.branch_id = m.branch_id and bp.product_id = m.product_id) plan from kk_min_stock m join kk_products p on p.id = m.product_id where m.branch_id in (${inList(ids)}) and m.min_qty > 0 and p.active = 1 order by ${PORD}, m.branch_id`))
-      .map(r => ({ branch_id: r.branch_id, branch: br.find(b => b.id === r.branch_id)?.name || '', product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, source: r.pb == null ? 'tong' : 'cn', qty: r3(r.cur ?? 0), min: r.min_qty, plan: r.plan ?? null }))
+  // Hàng đang dưới tồn min (LEFT JOIN kk_stock + kk_buy_plan thay cho 2 correlated subquery gây seq scan). Hàng chưa từng nhập coi như tồn 0.
+  async function lowItems(ids, preBr = null) {
+    const [br, rows] = await Promise.all([
+      preBr ? Promise.resolve(preBr) : activeBranches(),
+      q(`select m.branch_id, m.product_id, m.min_qty, p.code, p.name, p.unit, p.category, p.branch_id pb,
+          (s.open_qty + s.in_qty - s.huy_qty) as cur, bp.qty as plan
+        from kk_min_stock m
+        join kk_products p on p.id = m.product_id
+        left join kk_stock s on s.branch_id = m.branch_id and s.product_id = m.product_id
+        left join kk_buy_plan bp on bp.branch_id = m.branch_id and bp.product_id = m.product_id
+        left join kk_categories c on c.name = p.category
+        where m.branch_id in (${inList(ids)}) and m.min_qty > 0 and p.active = 1
+        order by coalesce(c.sort_order, 9999), p.category, p.sort_order, p.name, m.branch_id`),
+    ]);
+    const brMap = new Map(br.map(b => [b.id, b.name]));
+    return rows
+      .map(r => ({ branch_id: r.branch_id, branch: brMap.get(r.branch_id) || '', product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, source: r.pb == null ? 'tong' : 'cn', qty: r3(r.cur ?? 0), min: r.min_qty, plan: r.plan ?? null }))
       .filter(r => r.qty < r.min);
   }
   async function stockRows(ids, mgr) {
-    const mins = await minMap(ids);
-    const rows = await q(`select s.*, p.code, p.name, p.unit, p.category, p.price pprice from kk_stock s join kk_products p on p.id = s.product_id where s.branch_id in (${inList(ids)}) and p.active = 1 order by ${PORD}, s.branch_id`);
-    return rows.map(r => { const qn = avail(r), mn = mins.get(r.branch_id + ':' + r.product_id) || 0; return { branch_id: r.branch_id, product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, qty: qn, min: mn, low: mn > 0 && qn < mn, ...(mgr ? { price: priceOf(r), value: Math.round(qn * priceOf(r)), no_price: !priceOf(r) } : {}) }; });
+    const rows = await q(`select s.*, p.code, p.name, p.unit, p.category, p.price pprice, coalesce(m.min_qty, 0) as min_qty
+      from kk_stock s
+      join kk_products p on p.id = s.product_id
+      left join kk_min_stock m on m.branch_id = s.branch_id and m.product_id = s.product_id
+      left join kk_categories c on c.name = p.category
+      where s.branch_id in (${inList(ids)}) and p.active = 1
+      order by coalesce(c.sort_order, 9999), p.category, p.sort_order, p.name, s.branch_id`);
+    return rows.map(r => { const qn = avail(r), mn = r.min_qty || 0; return { branch_id: r.branch_id, product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, qty: qn, min: mn, low: mn > 0 && qn < mn, ...(mgr ? { price: priceOf(r), value: Math.round(qn * priceOf(r)), no_price: !priceOf(r) } : {}) }; });
   }
 
   // ---------- phiếu nhập ----------
@@ -199,32 +240,43 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
     const u = await q1('select * from kk_users where username = ?', String(body.username ?? '').trim().toLowerCase());
     if (!u || !u.active || !await checkPw(String(body.password ?? ''), u.pass)) throw bad('Sai tên đăng nhập hoặc mật khẩu', 401);
     const token = crypto.randomBytes(24).toString('hex'); await run('insert into kk_sessions values (?, ?, ?)', token, u.id, now().toISOString());
-    res.setHeader('Set-Cookie', `sid_kk=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`); return { ok: true };
+    res.setHeader('Set-Cookie', `sid_kk=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`);
+    if (scSecret) {
+      const sv = await signSession(scSecret, SC_SCOPE, token, slimUser(u), 180);
+      if (sv) res.setHeader('Set-Cookie', cookieStr('sc_kk', sv, { maxAge: 180 }));
+    }
+    return { ok: true };
   }, true);
-  R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_kk; if (t) await run('delete from kk_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_kk=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; }, true);
+  R('POST', '/api/auth/logout', async ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_kk; if (t) await run('delete from kk_sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_kk=; HttpOnly; Path=/; Max-Age=0'); res.setHeader('Set-Cookie', cookieStr('sc_kk', '', { maxAge: 0 })); return { ok: true }; }, true);
   R('GET', '/api/auth/me', async ({ user }) => ({ user: pub(user), chain: isChain(user), mgr: isMgr(user), demo, branches: user.branch_id ? (await activeBranches()).filter(b => b.id === user.branch_id) : await activeBranches() }));
   R('POST', '/api/auth/password', async ({ user, body }) => {
     if (!await checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
     await run('update kk_users set pass = ? where id = ?', await hashPw(n), user.id); return { ok: true };
   });
 
-  // tổng quan: trạng thái từng chi nhánh hôm nay (6 truy vấn song song thay vì 6×N)
+  // tổng quan: trạng thái từng chi nhánh hôm nay (gom xuống 3 câu song song thay vì 9 câu)
   R('GET', '/api/overview', async ({ user, req, query }) => {
     needMgr(user);
-    const ids = await scopeIds(user, req, query), t = todayStr(), mgr = isMgr(user), chain = isChain(user), list = inList(ids);
-    const [allBr, checks, stRows, lowAll, recCounts, wasteCounts, usedRows] = await Promise.all([
-      activeBranches(),
-      q(`select branch_id, status from kk_checks where branch_id in (${list}) and date = ?`, t),
+    const allBr = await activeBranches(), ids = scopeFrom(allBr, user, req, query), t = todayStr(), mgr = isMgr(user), chain = isChain(user), list = inList(ids);
+    const [stRows, lowAll, agg] = await Promise.all([
       stockRows(ids, mgr),
-      lowItems(ids),
-      q(`select branch_id, count(*) n from kk_receipts where branch_id in (${list}) and date = ? group by branch_id`, t),
-      q(`select branch_id, count(*) n from kk_waste where branch_id in (${list}) and status = 'cho' group by branch_id`),
-      chain ? q(`select branch_id, coalesce(sum(used_qty * price), 0) v from kk_closes where branch_id in (${list}) and date between ? and ? group by branch_id`, addDays(t, -6), t) : Promise.resolve([]),
+      lowItems(ids, allBr),
+      q1(`with
+        ck as (select branch_id, status from kk_checks where branch_id in (${list}) and date = ?),
+        rc as (select branch_id, count(*)::int n from kk_receipts where branch_id in (${list}) and date = ? group by branch_id),
+        ws as (select branch_id, count(*)::int n from kk_waste where branch_id in (${list}) and status = 'cho' group by branch_id),
+        us as (select branch_id, coalesce(sum(used_qty * price), 0) v from kk_closes where ?::bool and branch_id in (${list}) and date between ? and ? group by branch_id)
+        select
+          coalesce((select json_agg(row_to_json(ck)) from ck), '[]'::json) as checks,
+          coalesce((select json_agg(row_to_json(rc)) from rc), '[]'::json) as rec_counts,
+          coalesce((select json_agg(row_to_json(ws)) from ws), '[]'::json) as waste_counts,
+          coalesce((select json_agg(row_to_json(us)) from us), '[]'::json) as used_rows`,
+        t, t, chain, addDays(t, -6), t),
     ]);
-    const ckMap = new Map(checks.map(c => [c.branch_id, c.status]));
-    const recMap = new Map(recCounts.map(r => [r.branch_id, r.n]));
-    const wasteMap = new Map(wasteCounts.map(w => [w.branch_id, w.n]));
-    const usedMap = new Map(usedRows.map(u => [u.branch_id, u.v]));
+    const ckMap = new Map((agg?.checks || []).map(c => [Number(c.branch_id), c.status]));
+    const recMap = new Map((agg?.rec_counts || []).map(r => [Number(r.branch_id), Number(r.n) || 0]));
+    const wasteMap = new Map((agg?.waste_counts || []).map(w => [Number(w.branch_id), Number(w.n) || 0]));
+    const usedMap = new Map((agg?.used_rows || []).map(u => [Number(u.branch_id), Number(u.v) || 0]));
     const br = allBr.filter(b => ids.includes(b.id));
     return { today: t, branches: br.map(b => {
       const st = stRows.filter(x => x.branch_id === b.id);
@@ -327,25 +379,33 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
     await upsertStock(b, pid, { price: money(body.price) }); await run('update kk_stock set price = ? where branch_id = ? and product_id = ?', money(body.price), b, pid); return { ok: true };
   });
   R('GET', '/api/stock', async ({ user, req, query }) => {
-    const ids = await scopeIds(user, req, query), mgr = isMgr(user), rows = await stockRows(ids, mgr), br = await activeBranches();
+    const br = await activeBranches(), ids = scopeFrom(br, user, req, query), mgr = isMgr(user), rows = await stockRows(ids, mgr);
     // nhân viên chỉ cần danh sách hàng để báo hủy: không trả số tồn (giữ kiểm kho "mù")
     if (!mgr) return { rows: rows.map(({ qty, min, low, ...r }) => r) };
     return { rows, ...(mgr ? { by_branch: br.filter(b => ids.includes(b.id)).map(b => { const r = rows.filter(x => x.branch_id === b.id); return { id: b.id, name: b.name, items: r.length, value: r.reduce((s, x) => s + x.value, 0) }; }), total_value: rows.reduce((s, x) => s + x.value, 0) } : {}) };
   });
 
-  // nhập hàng (2 truy vấn gộp thay vì 2*N + 1)
+  // nhập hàng (1 truy vấn CTE json_agg thay vì 2 đợt tuần tự)
   R('GET', '/api/receipts', async ({ user, req, query }) => {
-    const ids = await scopeIds(user, req, query), from = date(query.from, 'từ ngày'), to = date(query.to, 'đến ngày'), mgr = isMgr(user);
-    const [br, recs] = await Promise.all([
-      activeBranches(),
-      q(`select r.*, u.name by_name from kk_receipts r left join kk_users u on u.id = r.user_id where r.branch_id in (${inList(ids)}) and r.date between ? and ? order by r.id desc limit 300`, from, to),
-    ]);
-    if (!recs.length) return [];
+    const br = await activeBranches(), ids = scopeFrom(br, user, req, query), from = date(query.from, 'từ ngày'), to = date(query.to, 'đến ngày'), mgr = isMgr(user);
     const brMap = new Map(br.map(b => [b.id, b.name]));
-    const items = await q('select i.*, p.code, p.name, p.unit from kk_receipt_items i join kk_products p on p.id = i.product_id where i.receipt_id = any(?::int[])', recs.map(r => r.id));
-    const itemMap = new Map();
-    for (const i of items) (itemMap.get(i.receipt_id) || itemMap.set(i.receipt_id, []).get(i.receipt_id)).push({ product_id: i.product_id, code: i.code, name: i.name, unit: i.unit, qty: i.qty, ...(mgr ? { price: i.price, value: Math.round(i.qty * i.price) } : {}) });
-    return recs.map(r => ({ id: r.id, branch_id: r.branch_id, branch: brMap.get(r.branch_id) || '', date: r.date, source: r.source, code: r.code, note: r.note, by: r.by_name || '', created_at: r.created_at, items: itemMap.get(r.id) || [] }));
+    const recs = await q(`with r as (
+        select r.*, u.name by_name
+        from kk_receipts r left join kk_users u on u.id = r.user_id
+        where r.branch_id in (${inList(ids)}) and r.date between ? and ?
+        order by r.id desc limit 300
+      ),
+      it as (
+        select i.receipt_id, json_agg(json_build_object('product_id', i.product_id, 'code', p.code, 'name', p.name, 'unit', p.unit, 'qty', i.qty, 'price', i.price)) as items
+        from kk_receipt_items i join kk_products p on p.id = i.product_id
+        where i.receipt_id in (select id from r)
+        group by i.receipt_id
+      )
+      select r.*, coalesce(it.items, '[]'::json) as items from r left join it on it.receipt_id = r.id order by r.id desc`, from, to);
+    return recs.map(r => ({
+      id: r.id, branch_id: r.branch_id, branch: brMap.get(r.branch_id) || '', date: r.date, source: r.source, code: r.code, note: r.note, by: r.by_name || '', created_at: r.created_at,
+      items: (r.items || []).map(i => ({ product_id: i.product_id, code: i.code, name: i.name, unit: i.unit, qty: Number(i.qty), ...(mgr ? { price: Number(i.price), value: Math.round(Number(i.qty) * Number(i.price)) } : {}) })),
+    }));
   });
   R('POST', '/api/receipts', async ({ user, body }) => {
     const b = await writeBranch(user), mgr = isMgr(user), list = Array.isArray(body.items) ? body.items : []; if (!list.length || list.length > 300) throw bad('Chưa có mặt hàng nào để nhập');
@@ -358,10 +418,39 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   // ---------- phiếu giao từ Kho Tổng: nhận không cần quét; lệch thì quản lý/leader xác nhận rồi gửi về Kho ----------
   async function kho(path, body) {
     if (!khoUrl || !syncSecret) throw bad('Chưa nối với Kho Tổng (thiếu địa chỉ hoặc SYNC_SECRET)', 503);
-    let r; try { r = await fetchFn(khoUrl.replace(/\/$/, '') + path, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': syncSecret }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) }); }
+    let r; try { r = await doFetch(khoUrl.replace(/\/$/, '') + path, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': syncSecret }, body: body && JSON.stringify(body), signal: AbortSignal.timeout(8000) }); }
     catch { throw bad('Không kết nối được tới Kho Tổng, thử lại sau', 502); }
     const d = await r.json().catch(() => ({})); if (!r.ok) throw bad('Kho Tổng từ chối: ' + (d.error || r.status), 502);
     return d;
+  }
+  async function readBillsDirect(b) {
+    const rows = await q(`with ord as (
+        select o.id, o.code, o.status, o.updated_at
+        from orders o join users u on u.id = o.customer_id
+        where u.kk_branch_id = ? and o.status in ('da_xac_nhan','dang_giao','da_giao','hoan_thanh') and o.updated_at > now() - interval '7 days'
+        order by o.id desc limit 30
+      ),
+      it as (
+        select i.order_id, json_agg(json_build_object('code', i.sku, 'name', i.name, 'unit', coalesce(p.unit, ''), 'qty', i.qty, 'price', i.price) order by i.id) as items
+        from order_items i join products p on p.id = i.product_id
+        where i.order_id in (select id from ord) and i.qty > 0
+        group by i.order_id
+      ),
+      df as (
+        select distinct on (order_id) order_id, status, reason, items, note
+        from order_diffs where order_id in (select id from ord)
+        order by order_id, id desc
+      )
+      select ord.code, ord.status, ord.updated_at, coalesce(it.items, '[]'::json) as items,
+        case when df.order_id is not null then json_build_object('status', df.status, 'reason', df.reason, 'items', df.items, 'note', df.note) else null end as diff
+      from ord left join it on it.order_id = ord.id left join df on df.order_id = ord.id
+      order by ord.id desc`, b);
+    return rows.map(o => ({
+      code: o.code, status: o.status,
+      date: new Date(new Date(o.updated_at).getTime() + 7 * 3600e3).toISOString().slice(0, 10),
+      items: (o.items || []).map(i => ({ code: i.code, name: i.name, unit: i.unit || '', qty: Number(i.qty), price: Number(i.price) })),
+      diff: o.diff ? { status: o.diff.status, reason: o.diff.reason, items: typeof o.diff.items === 'string' ? JSON.parse(o.diff.items || '[]') : (o.diff.items || []), note: o.diff.note } : null,
+    }));
   }
   const received = async (b, code) => !!await q1('select 1 from kk_receipts where branch_id = ? and code = ?', b, code);
   const diffRows = async b => (await q('select d.id, d.code, d.items, d.note, u.name by_name from kk_bill_diffs d left join kk_users u on u.id = d.created_by where d.branch_id = ? order by d.id', b)).map(r => ({ ...r, items: JSON.parse(r.items) }));
@@ -407,13 +496,17 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
   R('GET', '/api/bills', async ({ user }) => {
     if (!user.branch_id) return { waiting: [], pending: [], results: [] };
     const b = await writeBranch(user);
-    let bills, errMsg = '';
-    const [rawPending] = await Promise.all([
-      diffRows(b),
-      kho('/internal/bills?branch=' + b).then(d => { bills = d.bills; }).catch(e => { errMsg = e.message; }),
-    ]);
+    let bills = null, errMsg = '';
+    const loadBills = async () => {
+      if (directPg && !fetchFn) {
+        try { bills = await readBillsDirect(b); return; }
+        catch (e) { if (e?.code !== '42P01') { errMsg = e.message; return; } }
+      }
+      await kho('/internal/bills?branch=' + b).then(d => { bills = d.bills; }).catch(e => { errMsg = e.message; });
+    };
+    const [rawPending] = await Promise.all([diffRows(b), loadBills()]);
     const pending = rawPending.map(r => ({ ...r, items: noPrice(user, r.items) }));
-    if (errMsg) return { waiting: [], pending, results: [], error: errMsg };
+    if (errMsg || !bills) return { waiting: [], pending, results: [], error: errMsg };
     const pendingCodes = new Set(pending.map(p => p.code));
     const codes = bills.map(x => x.code);
     const recSet = new Set(codes.length ? (await q('select code from kk_receipts where branch_id = ? and code = any(?::text[])', b, codes)).map(r => r.code) : []);
@@ -808,6 +901,7 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
           await run('update kk_users set name = ?, branch_id = ?, role = ?, active = ? where id = ?', name, bid, role, active, old.id);
           if (pwHash) await run('update kk_users set pass = ? where id = ?', pwHash, old.id);
           if (!active || pwHash) await run('delete from kk_sessions where user_id = ?', old.id);
+          markRevoked(SC_SCOPE, old.id);
         } else { if (!pwHash) throw bad('Mật khẩu tối thiểu 6 ký tự'); await run('insert into kk_users (username, name, role, pass, branch_id, active) values (?,?,?,?,?,?)', username, name, role, pwHash, bid, active); }
       }
     });
@@ -880,6 +974,8 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
               : [await q1(uSql, ...uArgs), null, null];
             if (!u) throw Object.assign(new Error('Trang này chưa có tài khoản quản lý chuỗi'), { status: 403 });
             const cookie = `sid_kk=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${secure}`;
+            const scVal = scSecret ? await signSession(scSecret, SC_SCOPE, token, slimUser(u), 180) : '';
+            const ssoCookies = [cookie, ...(scVal ? [cookieStr('sc_kk', scVal, { maxAge: 180, secure: url.protocol === 'https:' })] : [])];
             if (wantsHtml && assetRes?.ok && (assetRes.headers.get('content-type') || '').includes('text/html')) {
               const html = await assetRes.text();
               if (html.includes('</head>')) {
@@ -887,10 +983,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
                 const mePayload = { user: pub(u), chain: isChain(u), mgr: isMgr(u), demo, branches };
                 const safeJson = v => JSON.stringify(v).replace(/[<>&\u2028\u2029]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
                 const boot = `<script>history.replaceState(null,"","/");try{sessionStorage.setItem("me:v1",JSON.stringify(Object.assign(${safeJson(mePayload)},{_ssoAt:Date.now()})));}catch{}</script>`;
-                return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Set-Cookie': cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } });
+                const h = new Headers({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' });
+                for (const c of ssoCookies) h.append('Set-Cookie', c);
+                return new Response(html.replace('</head>', boot + '</head>'), { status: 200, headers: h });
               }
             }
-            return new Response(null, { status: 302, headers: { Location: '/', 'Set-Cookie': cookie, 'Cache-Control': 'no-store' } });
+            const rh = new Headers({ Location: '/', 'Cache-Control': 'no-store' });
+            for (const c of ssoCookies) rh.append('Set-Cookie', c);
+            return new Response(null, { status: 302, headers: rh });
           } catch (e) { return new Response(ssoFail(e.status ? e.message : 'Lỗi máy chủ'), { status: e.status || 500, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }); }
         }
         if ((P === '/internal/sync' || P === '/internal/products') && M === 'POST') { secretOk(request); return json(200, P === '/internal/sync' ? await sync(await readBody(request)) : await syncProducts(await readBody(request, 2e6))); }
@@ -906,9 +1006,14 @@ export function createApp({ demo = false, syncSecret = '', khoUrl = '', fetchFn 
         if (!route) throw bad('Không tìm thấy', 404);
         let body = {};
         if (M === 'POST') { const maxBody = ['/api/opening', '/api/plan', '/api/check/save'].includes(P) ? 1_000_000 : 100e3; body = await readBody(request, maxBody); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
-        const req = { headers: Object.fromEntries(request.headers) }, user = route.r.open ? null : await userFrom(req);
-        if (!route.r.open && !user) throw bad('Vui lòng đăng nhập', 401);
         const hdr = new Headers(), res = { setHeader: (k, v) => hdr.append(k, v) };
+        const forceDb = P === '/api/auth/me' || P === '/api/auth/password';
+        const req = { headers: Object.fromEntries(request.headers) }, user = route.r.open ? null : await userFrom(req, { forceDb, hdr });
+        if (!route.r.open && !user) {
+          const eh = new Headers({ 'Cache-Control': 'no-store' });
+          for (const c of hdr.getSetCookie()) eh.append('Set-Cookie', c + secure);
+          return Response.json({ error: 'Vui lòng đăng nhập' }, { status: 401, headers: eh });
+        }
         const out = await route.r.fn({ req, user, body, query: Object.fromEntries(url.searchParams), params: route.m.groups || {} }, res);
         const h = new Headers({ 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' }); for (const c of hdr.getSetCookie()) h.append('Set-Cookie', c + secure);
         return new Response(JSON.stringify(out ?? { ok: true }), { status: 200, headers: h });
