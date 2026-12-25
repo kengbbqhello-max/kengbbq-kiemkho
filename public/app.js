@@ -169,7 +169,8 @@ async function kiemKho(el, signal) {
   el.innerHTML = `<div class="page-head"><div><h1>Kiểm kho cuối ngày</h1><div class="upd">${dow(d.date)} ${dmyFull(d.date)} · ${done ? `đã chốt lúc ${hm(d.closed_at)} bởi ${esc(d.closed_by)}` : 'đếm số thực tế từng mặt hàng, hết hàng thì nhập 0. Nhiều người cùng đếm được: bấm Lưu nháp thì người khác thấy'}</div></div>
     <div class="row" style="flex:0 0 auto">${past.length || missed.length ? `<select id="kd" aria-label="Chọn ngày kiểm"><option value="">Hôm nay</option>${missed.map(x => `<option value="${x}" ${x === kDate ? 'selected' : ''}>${dow(x)} ${dmyFull(x)} · chưa chốt</option>`).join('')}${[...new Set(past.map(x => x.date))].filter(x => x !== today()).map(x => `<option value="${x}" ${x === kDate ? 'selected' : ''}>${dow(x)} ${dmyFull(x)}</option>`).join('')}</select>` : ''}${done && mgr && d.date === past[0]?.date ? `<button id="reopen">${ic('undo')} Mở lại phiếu</button>` : ''}${edit ? `<button id="save">Lưu nháp</button><button class="primary" id="close">${ic('checkc')} Chốt kiểm kho</button>` : ''}${done && mgr ? `<button id="xl">Xuất Excel</button>` : ''}</div></div>${mgr && kDate ? '' : viewOnly()}
     ${bu && edit ? `<div class="notice">${ic('alert')} Chốt bù ngày ${dmyFull(d.date)}: nhập số đếm thực tế lúc cuối ngày đó. Phiếu nhập, hủy làm sau ngày này vẫn được giữ cho các ngày sau. Chốt bù từ ngày cũ nhất trước.</div>` : ''}
-    ${edit ? `<p class="muted" id="prog"></p>` : ''}${done ? '' : ''}
+    ${edit ? `<p class="muted" id="prog"></p>` : ''}
+    ${d.lines.length ? '<input type="search" id="find" placeholder="Tìm sản phẩm theo tên hoặc mã…" aria-label="Tìm sản phẩm" autocomplete="off" enterkeyhint="search" style="position:sticky;z-index:20;margin:0 0 10px"><div class="card empty" id="none" hidden>Không tìm thấy sản phẩm.</div>' : ''}
     ${d.lines.length ? (done && mgr ? `<div class="card"><div class="table-wrap"><table><thead><tr><th>Mặt hàng</th><th class="num">Tồn đầu</th><th class="num">Nhập</th><th class="num">Hủy</th><th class="num">Thực tế</th><th class="num">Xuất dùng</th><th class="num">Giá trị dùng</th></tr></thead>
       <tbody>${grouped_(d.lines, l => `<tr><td><b>${esc(l.name)}</b></td><td class="num">${num(l.open)}</td><td class="num">${num(l.in)}</td><td class="num">${num(l.huy)}</td><td class="num">${num(l.actual)} ${esc(l.unit)}</td><td class="num ${l.used < 0 ? 'diff neg' : ''}"><b>${num(l.used)}</b></td><td class="num">${vnd(l.used_value)}${mgr ? ` <button class="sm" data-fix="${l.product_id}" aria-label="Sửa số đếm ${esc(l.name)}">${ic('pencil')}</button>` : ''}</td></tr>`, c => `<tr class="cat"><td colspan="7">${esc(c)}</td></tr>`)}</tbody>
       <tfoot><tr><th colspan="8">Tổng giá trị xuất dùng</th><th class="num">${vnd(d.lines.reduce((s, l) => s + l.used_value, 0))}</th></tr></tfoot></table></div></div>`
@@ -179,6 +180,15 @@ async function kiemKho(el, signal) {
   $$('[data-fix]', el).forEach(b => b.onclick = () => { const l = d.lines.find(x => x.product_id === Number(b.dataset.fix));
     const dl = modal(`<h2>Sửa số đếm ${dmyFull(d.date)}</h2><form id="f"><p><label>${esc(l.name)} (${esc(l.unit)})</label><input id="a" type="number" step="any" min="0" value="${l.actual}" required></p><p class="muted">Xuất dùng ngày này và lần kiểm kế tiếp sẽ tự tính lại.</p><div class="row"><button type="button" data-close>Hủy</button><button class="primary">Lưu</button></div></form>`, 'dlg-sm');
     $('#f', dl).onsubmit = safe(async e => { e.preventDefault(); await post('/api/check/edit', { date: d.date, product_id: l.product_id, actual: $('#a', dl).value }); dl.close(); toast('Đã sửa số đếm'); kiemKho(el); }); });
+  const find = $('#find', el);
+  if (find) { // chỉ ẩn/hiện dòng: số đã nhập và nút Lưu/Chốt không đổi
+    const rows = $$(done && mgr ? 'tbody tr:not(.cat)' : '.cnt', el), bare = s => String(s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/đ/g, 'd');
+    find.style.top = ($(".topbar")?.offsetHeight || 0) + 6 + "px";
+    find.oninput = () => { const q = bare(find.value.trim());
+      rows.forEach((r, i) => { r.hidden = !bare(`${d.lines[i].name} ${d.lines[i].code}`).includes(q); });
+      $$('.cat', el).forEach(h => { let n = h.nextElementSibling; while (n && !n.matches('.cat') && n.hidden) n = n.nextElementSibling; h.hidden = !n || n.matches('.cat'); });
+      $('#none', el).hidden = rows.some(r => !r.hidden); };
+  }
   if (done && mgr) $('#xl', el).onclick = () => xlsx(`kiem-kho-${d.date}.xlsx`, [sheet('Kiem_kho', [['Mặt hàng', 'text'], ['Đơn vị', 'text'], ['Tồn đầu', 'qty'], ['Nhập', 'qty'], ['Hủy', 'qty'], ['Thực tế', 'qty'], ['Xuất dùng', 'qty'], ['Giá nhập', 'money'], ['Giá trị dùng', 'money']], d.lines.map(l => [l.name, l.unit, l.open, l.in, l.huy, l.actual, l.used, l.price, l.used_value]))]);
   $('#reopen', el)?.addEventListener('click', safe(async () => { if (await confirmBox('Mở lại phiếu kiểm kho vừa chốt?')) { await post('/api/check/reopen'); toast('Đã mở lại phiếu'); kiemKho(el); } }));
   if (!edit) return;

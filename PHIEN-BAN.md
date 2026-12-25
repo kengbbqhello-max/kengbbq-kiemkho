@@ -23,3 +23,4 @@ Thay đổi đi kèm: KẺNG BBQ TỔNG v4 (thêm trang KIỂM KHO CN, tab tài 
 | v13 | 2026-12-12 | Nhân viên chỉ còn Nhập hàng, Kiểm kho, Hủy hàng (chặn cả ở máy chủ). Tạo phân loại mới ngay trong form thêm hàng, thêm nút "+ Thêm hàng" trên từng phân loại của chi nhánh. |
 | v13 (cập nhật) | 2026-12-17 | `/internal/summary` có thêm bảng "Món xuất dùng nhiều nhất (ước tính bán ra)" (nhập từ Kho, xuất dùng, giá trị) cho Dashboard Tổng, ở cả `summary.js` và `src/cloud/summary.js`. Chỉ đọc. Chưa deploy. |
 | v14 | 2026-12-17 | Kiểm kho: quản lý, leader, tổng chốt bù được ngày quên chốt (trong 14 ngày, từ ngày cũ nhất; số nhập/hủy làm sau ngày đó giữ cho hôm nay; ghi lịch sử sửa). Tổng chọn chi nhánh rồi sửa số đã chốt hoặc mở lại phiếu gần nhất. Nhân viên vẫn chỉ đếm hôm nay. Chưa deploy. |
+| v15 | 2026-12-25 | Trang Kiểm kho có ô tìm sản phẩm theo tên hoặc mã (gõ không dấu cũng được). Chỉ ẩn/hiện dòng, số đã nhập giữ nguyên. |
