@@ -11,7 +11,10 @@ test('P0-2/P1-1: build.mjs dựng dist sạch, không thiếu asset và _headers
   execFileSync(process.execPath, ['build.mjs'], { cwd: ROOT, stdio: 'pipe' });
   const dist = join(ROOT, 'dist');
   const rootFiles = readdirSync(dist, { withFileTypes: true }).filter(d => d.isFile()).map(d => d.name);
-  assert.deepEqual(rootFiles.filter(f => /\.(js|css)$/.test(f)), [], 'không để sót .js/.css chưa hash ở root dist');
+  assert.deepEqual(rootFiles.filter(f => /\.(js|css)$/.test(f) && f !== 'sw.js'), [], 'không để sót .js/.css chưa hash ở root dist (ngoại trừ sw.js)');
+  assert.ok(existsSync(join(dist, 'sw.js')), 'phải sinh dist/sw.js');
+  assert.ok(existsSync(join(dist, 'robots.txt')), 'phải sinh dist/robots.txt');
+  assert.match(readFileSync(join(dist, 'robots.txt'), 'utf8'), /Disallow:\s*\//);
 
   const htmls = rootFiles.filter(f => f.endsWith('.html')).map(f => join(dist, f));
   const assets = readdirSync(join(dist, 'assets')).map(f => join(dist, 'assets', f));
@@ -38,8 +41,18 @@ test('P0-2/P1-1: build.mjs dựng dist sạch, không thiếu asset và _headers
 
   const headers = readFileSync(join(dist, '_headers'), 'utf8');
   assert.match(headers, /\/assets\/\*[\s\S]*immutable/);
+  assert.match(headers, /^\/sw\.js\r?\n\s+Cache-Control:\s*no-cache/m);
+  assert.match(headers, /X-Robots-Tag:\s*noindex,\s*nofollow/);
+  assert.match(headers, /X-Content-Type-Options:\s*nosniff/);
+  assert.match(headers, /X-Frame-Options:\s*DENY/);
+  assert.match(headers, /Referrer-Policy:\s*no-referrer/);
+  assert.match(headers, /Permissions-Policy:/);
   assert.match(headers, /^\/\r?\n\s+Cache-Control:.*(?:no-cache|max-age=0)/m);
   assert.match(headers, /^\/\*\.html\r?\n\s+Cache-Control:.*(?:no-cache|max-age=0)/m);
+
+  const mainCss = assets.find(f => f.endsWith('.css'));
+  const cssText = readFileSync(mainCss, 'utf8');
+  assert.ok(cssText.indexOf('latin-ext-wght-normal.woff2') < cssText.indexOf('vietnamese-wght-normal.woff2'), 'latin-ext @font-face phải đứng trước vietnamese');
 
   const wrangler = readFileSync(join(ROOT, 'wrangler.toml'), 'utf8');
   assert.doesNotMatch(wrangler, /\[observability/i);

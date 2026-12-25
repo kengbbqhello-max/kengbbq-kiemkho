@@ -153,7 +153,10 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
   // ---------- API ----------
   const routes = [];
   const R = (method, pattern, fn, open = false) => routes.push({ method, re: new RegExp('^' + pattern.replace(/:(\w+)/g, '(?<$1>[^/]+)') + '$'), fn, open });
-  R('GET', '/api/auth/hint', () => ({ hint: demo ? 'Tài khoản demo: admin (TỔNG, xem tất cả chi nhánh), ql1 (quản lý Q1), lead1 (leader Q1), nv1 (nhân viên Q1), ql2, nv2 (Quận 3), ql3 (Quận 7 mới mở, thử tồn đầu kỳ) · Mật khẩu: demo1234' : '' }), true);
+  const kkHint = () => (demo ? 'Tài khoản demo: admin (TỔNG, xem tất cả chi nhánh), ql1 (quản lý Q1), lead1 (leader Q1), nv1 (nhân viên Q1), ql2, nv2 (Quận 3), ql3 (Quận 7 mới mở, thử tồn đầu kỳ) · Mật khẩu: demo1234' : '');
+  const kkMe = user => ({ user: pub(user), chain: isChain(user), mgr: isMgr(user), demo, branches: user.branch_id ? activeBranches().filter(b => b.id === user.branch_id) : activeBranches() });
+  R('GET', '/api/auth/hint', () => ({ hint: kkHint() }), true);
+  R('GET', '/api/auth/session', ({ user }) => (user ? { authenticated: true, ...kkMe(user) } : { authenticated: false, user: null, hint: kkHint() }), true);
   R('POST', '/api/auth/login', ({ body }, res) => {
     const u = q1('select * from users where username = ?', String(body.username ?? '').trim().toLowerCase());
     if (!u || !u.active || !checkPw(String(body.password ?? ''), u.pass)) throw bad('Sai tên đăng nhập hoặc mật khẩu', 401);
@@ -161,7 +164,7 @@ export function createApp({ dbPath = ':memory:', demo = false, seed, syncSecret 
     res.setHeader('Set-Cookie', `sid_kk=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${30 * 86400}`); return { ok: true };
   }, true);
   R('POST', '/api/auth/logout', ({ req }, res) => { const t = parseCookie(req.headers.cookie).sid_kk; if (t) run('delete from sessions where token = ?', t); res.setHeader('Set-Cookie', 'sid_kk=; HttpOnly; Path=/; Max-Age=0'); return { ok: true }; }, true);
-  R('GET', '/api/auth/me', ({ user }) => ({ user: pub(user), chain: isChain(user), mgr: isMgr(user), demo, branches: user.branch_id ? activeBranches().filter(b => b.id === user.branch_id) : activeBranches() }));
+  R('GET', '/api/auth/me', ({ user }) => kkMe(user));
   R('POST', '/api/auth/password', ({ user, body }) => {
     if (!checkPw(String(body.old_password ?? ''), user.pass)) throw bad('Mật khẩu hiện tại không đúng', 403); const n = String(body.new_password ?? ''); if (n.length < 6) throw bad('Mật khẩu mới tối thiểu 6 ký tự');
     run('update users set pass = ? where id = ?', hashPw(n), user.id); return { ok: true };

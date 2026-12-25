@@ -378,7 +378,7 @@ async function boot() {
     }
     const items = ITEMS.filter(i => !i.mgr || me.mgr), ids = new Set(items.map(i => i.id)), tabs = items.slice(0, 4), menu = items.filter(i => !i.hidden), noMore = menu.length <= 4, roleLabel = me.chain ? 'TỔNG' : ROLE[me.user.role];
     const link = i => `<a href="#/${i.id}" data-id="${i.id}"><span class="ic">${gi(i.icon)}</span><span class="lbl">${esc(i.short || i.label)}</span></a>`;
-    const brand = `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
+    const brand = `<a class="brand" href="#/"><img src="/logo.png" width="46" height="46" alt="Logo Kẻng BBQ"><span><b>KIỂM KHO CN</b><small>Kẻng BBQ · ${roleLabel}</small></span></a>`;
     const meHtml = `<span class="av" aria-hidden="true">${esc(initials(me.user.name.replace(/\(.*\)/, "").trim()))}</span><div><b>${esc(me.user.name)}</b><small style="display:block;opacity:.8">${roleLabel}</small></div>`;
     document.body.className = 'has-side';
     document.body.innerHTML = `<aside class="side">${brand}<nav aria-label="Menu chính">${menu.map(link).join('')}</nav><div class="me">${meHtml}<div class="btns"><button class="sm" data-pw>Đổi mật khẩu</button><button class="sm" data-logout>Đăng xuất</button></div></div></aside>
@@ -423,7 +423,12 @@ async function boot() {
   if (cached?.user) mount(cached);
   if (skipMe) return;
   try {
-    const fresh = await api('/api/auth/me');
+    const res = await api('/api/auth/session');
+    if (!res?.authenticated) {
+      clearCache();
+      return renderAuth(res?.hint);
+    }
+    const { authenticated, ...fresh } = res;
     const changed = !cached || authSig(cached) !== authSig(fresh);
     try { sessionStorage.setItem('me:v1', JSON.stringify(fresh)); } catch {}
     if (!booted || changed) mount(fresh);
@@ -443,7 +448,7 @@ function changePassword() {
 function renderAuth(hint) {
   clearCache();
   document.body.className = 'auth';
-  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ"><div class="name">KIỂM KHO CN</div><div class="sub">Kẻng BBQ · kiểm xuất nhập tồn tại từng chi nhánh</div>
+  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" width="46" height="46" alt="Logo Kẻng BBQ"><div class="name">KIỂM KHO CN</div><div class="sub">Kẻng BBQ · kiểm xuất nhập tồn tại từng chi nhánh</div>
     <ul><li>${gi('inbox')} Nhập hàng bằng QR trên bill Kho Tổng</li><li>${gi('clipboard')} Kiểm kho cuối ngày, tự tính xuất dùng</li><li>${gi('alert')} Báo hủy hàng, quản lý duyệt và xử lý</li></ul></section>
     <section class="auth-pane"><div style="width:min(400px,100%)"><form class="card" id="f" style="padding:30px"><h1>Đăng nhập</h1><p class="muted" style="margin-top:0">Dành cho nhân viên, leader, quản lý chi nhánh và tổng</p>
     <p><label for="u">Tên đăng nhập</label><input id="u" autocomplete="username" required autofocus></p><p><label for="p">Mật khẩu</label><input id="p" type="password" autocomplete="current-password" required></p>

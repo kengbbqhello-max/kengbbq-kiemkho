@@ -214,7 +214,7 @@ const currentId = () => (location.hash.replace(/^#\/?/, '').split('?')[0]) || ''
 /* cfg: { brand, sub, tag, bullets: [[icon, chữ]], join, items: [{id,label,short,icon}], tabOrder, pages: {id: fn(view)}, home, pending: true|false, onReady } */
 export async function bootApp(cfg) {
   let items = cfg.items, pageIds = new Set(items.map(i => i.id));
-  const brandHtml = () => `<a class="brand" href="#/"><img src="/logo.png" alt="Logo Kẻng BBQ"><span><b>${esc(cfg.brand)}</b><small>${esc(ctx.shop.name)} · ${esc(cfg.sub)}</small></span></a>`;
+  const brandHtml = () => `<a class="brand" href="#/"><img src="/logo.png" width="46" height="46" alt="Logo Kẻng BBQ"><span><b>${esc(cfg.brand)}</b><small>${esc(ctx.shop.name)} · ${esc(cfg.sub)}</small></span></a>`;
   let me;
   try { me = await api('/api/auth/me'); } catch { return renderAuth(cfg, (await api('/api/auth/hint').catch(() => ({}))).hint); }
   Object.assign(ctx, { user: me.user, shop: me.shop, roles: me.roles });
@@ -285,7 +285,7 @@ function changePassword() {
 function renderAuth(cfg, hint) {
   const code = new URLSearchParams(location.search).get('join') || '';
   document.body.className = 'auth';
-  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" alt="Logo Kẻng BBQ — Hệ thống lẩu nướng"><div class="name">${esc(cfg.brand)}</div>
+  document.body.innerHTML = `<section class="auth-hero"><img src="/logo.png" width="46" height="46" alt="Logo Kẻng BBQ — Hệ thống lẩu nướng"><div class="name">${esc(cfg.brand)}</div>
     <div class="sub">${esc(cfg.tag)}</div><ul>${cfg.bullets.map(([i, t]) => `<li>${gi(i)} ${esc(t)}</li>`).join('')}</ul></section>
     <section class="auth-pane"><div style="width:min(400px,100%)">
     <form class="card" id="f" style="padding:30px"><h1>Đăng nhập</h1><p class="muted" style="margin-top:0">${esc(cfg.authSub)}</p>
