@@ -1,10 +1,13 @@
-// Signed Session Cookie (HMAC-SHA256 qua Web Crypto) — bỏ 1 vòng truy vấn DB kiểm tra phiên trên mỗi API.
-// Fail-closed: thiếu secret, sai chữ ký, hết hạn, lệch scope/token, hoặc user bị thu hồi trong isolate -> trả null (quay về kiểm tra DB).
+// Signed Session Cookie (HMAC-SHA256 qua Web Crypto) — bỏ 1 vòng truy vấn DB kiểm tra phiên trên mỗi GET API.
+// Fail-closed: thiếu secret, sai chữ ký, hết hạn, lệch scope/token, hoặc user bị thu hồi (local hoặc bảng app_session_revokes) -> trả null (quay về kiểm tra DB).
 
 const ENC = new TextEncoder();
 const DEC = new TextDecoder();
 const keyCache = new Map(); // secret -> Promise<CryptoKey>
 const revokedAt = new Map(); // `${scope}:${userId|*}` -> epochMs
+const lastSync = new Map(); // scope -> epochMs
+const inflightSync = new Map(); // scope -> Promise<void>
+const REVOKE_WINDOW_MS = 200_000; // > TTL 180s của sc_*
 
 function b64uEnc(bytes) {
   let s = '';
@@ -32,13 +35,17 @@ function getKey(secret) {
 
 const tokTag = token => String(token || '').slice(0, 16);
 
-export function markRevoked(scope, userId = null) {
-  const now = Date.now();
+export function markRevoked(scope, userId = null, ts = Date.now()) {
+  const now = Number(ts) || Date.now();
   if (revokedAt.size > 500) {
     const cutoff = now - 600_000;
     for (const [k, v] of revokedAt) if (v < cutoff) revokedAt.delete(k);
   }
-  revokedAt.set(`${scope}:${userId == null ? '*' : userId}`, now);
+  const key = `${scope}:${userId == null ? '*' : userId}`;
+  const prev = revokedAt.get(key) || 0;
+  const val = Math.max(prev, now);
+  revokedAt.set(key, val);
+  return val;
 }
 
 export function isRevoked(scope, userId, iat) {
@@ -49,6 +56,79 @@ export function isRevoked(scope, userId, iat) {
     if (one && iat <= one) return true;
   }
   return false;
+}
+
+export function clearRevokeCache() {
+  revokedAt.clear();
+  lastSync.clear();
+  inflightSync.clear();
+}
+
+// Ghi mốc thu hồi cả vào RAM isolate hiện tại lẫn bảng dùng chung app_session_revokes (xuyên isolate & xuyên web).
+// LƯU Ý: luôn gọi NGOÀI transaction (sau khi tx commit) để tránh lỗi 42P01 làm abort transaction trên DB test chưa chạy SQL 08.
+export async function persistRevoke(db, scope, userId = null) {
+  const ts = markRevoked(scope, userId);
+  if (typeof caches !== 'undefined' && caches?.default && scope) {
+    try { await caches.default.delete(new Request(`https://sc-revokes.internal/${encodeURIComponent(scope)}`)); } catch {}
+  }
+  if (!db?.run || !scope) return ts;
+  const uid = userId == null ? 0 : Number(userId);
+  if (!Number.isInteger(uid) || uid < 0) return ts;
+  try {
+    await db.run(
+      `INSERT INTO app_session_revokes (scope, user_id, revoked_at) VALUES (?, ?, ?)
+       ON CONFLICT (scope, user_id) DO UPDATE SET revoked_at = GREATEST(app_session_revokes.revoked_at, EXCLUDED.revoked_at)`,
+      scope, uid, ts,
+    );
+  } catch (e) {
+    if (e?.code !== '42P01') console.error('persistRevoke failed:', e?.message || e);
+  }
+  return ts;
+}
+
+// Đồng bộ mốc thu hồi từ bảng app_session_revokes (cache Edge 10 giây trên Cloudflare Workers để giữ 0 DB query trên luồng GET nóng).
+export async function syncRevocations(db, scope, { request = null, waitUntil = null, force = false, ttlMs = 10_000 } = {}) {
+  if (!db?.all || !scope) return;
+  const hasEdgeCache = typeof caches !== 'undefined' && caches?.default;
+  if (!force && !hasEdgeCache) return;
+  const now = Date.now();
+  if (!force && now - (lastSync.get(scope) || 0) < ttlMs) return;
+  if (!force && inflightSync.has(scope)) return inflightSync.get(scope);
+
+  const job = (async () => {
+    try {
+      const cacheKey = hasEdgeCache ? new Request(`https://sc-revokes.internal/${encodeURIComponent(scope)}`) : null;
+      let pairs = null;
+      if (!force && cacheKey) {
+        try {
+          const hit = await caches.default.match(cacheKey);
+          if (hit) pairs = await hit.json();
+        } catch {}
+      }
+      if (!Array.isArray(pairs)) {
+        const rows = await db.all('SELECT user_id, revoked_at FROM app_session_revokes WHERE scope = ? AND revoked_at > ?', scope, now - REVOKE_WINDOW_MS);
+        pairs = rows.map(r => [Number(r.user_id) || 0, Number(r.revoked_at) || 0]);
+        if (cacheKey) {
+          const ttlSec = Math.max(1, Math.round(ttlMs / 1000));
+          const putP = caches.default.put(cacheKey, new Response(JSON.stringify(pairs), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${ttlSec}` },
+          })).catch(() => {});
+          if (typeof waitUntil === 'function') waitUntil(putP);
+        }
+      }
+      for (const [uid, ts] of pairs) {
+        if (ts > 0) markRevoked(scope, uid === 0 ? null : uid, ts);
+      }
+      lastSync.set(scope, Date.now());
+    } catch (e) {
+      if (e?.code !== '42P01') console.error('syncRevocations failed:', e?.message || e);
+      lastSync.set(scope, Date.now());
+    } finally {
+      inflightSync.delete(scope);
+    }
+  })();
+  if (!force) inflightSync.set(scope, job);
+  return job;
 }
 
 export async function signSession(secret, scope, token, user, ttlSec = 180) {

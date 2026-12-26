@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCloudApp } from './cloud-env.js';
 import { seedDemo } from '../src/cloud/demo-data.js';
+import { clearRevokeCache, syncRevocations } from '../src/cloud/session-cookie.js';
 
 test('Cụm 2 Kiểm Kho: sc_kk giảm 1 DB query & lowItems() LEFT JOIN bắt cả SP có min_qty > 0 chưa có dòng kk_stock', async () => {
-  const { db, app, rawDb } = await createCloudApp({ seed: seedDemo, syncSecret: 'sec-kk-perf' });
+  const { db, app, pg, rawDb } = await createCloudApp({ seed: seedDemo, syncSecret: 'sec-kk-perf' });
   try {
     // Tạo 1 SP mới đặt tồn min = 5 nhưng chưa có bản ghi kk_stock nào ở chi nhánh 1
     const pid = await rawDb.insert("insert into kk_products (branch_id, code, name, unit, price, source, active) values (null, 'LOWNOSTOCK', 'Hàng chưa nhập tồn', 'kg', 100000, 'tong', 1)");
@@ -52,6 +53,25 @@ test('Cụm 2 Kiểm Kho: sc_kk giảm 1 DB query & lowItems() LEFT JOIN bắt c
     const recRes = await app.handle(new Request('https://kk.test/api/receipts?from=2026-12-01&to=2026-12-31', { headers: { Cookie: `${sidC}; ${scC}` } }), { db: countedDb });
     assert.equal(recRes.status, 200);
     assert.ok(qCount <= 2, `/api/receipts CTE với sc_kk phải <= 2 DB query, thực tế ${qCount}`);
+
+    // Thu hồi phiên xuyên isolate: /internal/sync khóa ql1 -> POST chặn ngay 401, GET chặn sau sync
+    await pg.exec('create table if not exists app_session_revokes (scope text not null, user_id int not null default 0, revoked_at bigint not null, primary key (scope, user_id))');
+    const synRes = await app.handle(new Request('https://kk.test/internal/sync', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Sync-Secret': 'sec-kk-perf' },
+      body: JSON.stringify({ branches: [], account: { username: 'ql1', name: 'QL1', role: 'quanly', branch_id: 1, active: false } }),
+    }), { db: rawDb });
+    assert.equal(synRes.status, 200);
+    clearRevokeCache();
+    const postRev = await app.handle(new Request('https://kk.test/api/waste', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Cookie: `${sidC}; ${scC}` },
+      body: JSON.stringify({ product_id: pid, qty: 1, reason: 'test' }),
+    }), { db: rawDb });
+    assert.equal(postRev.status, 401);
+    await syncRevocations(rawDb, 'kk', { force: true });
+    const getRev = await app.handle(new Request('https://kk.test/api/overview', {
+      headers: { Cookie: `${sidC}; ${scC}` },
+    }), { db: rawDb });
+    assert.equal(getRev.status, 401);
   } finally {
     await db.close();
   }
