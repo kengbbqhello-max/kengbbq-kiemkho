@@ -12,6 +12,7 @@ export async function newPg() {
   await pg.exec(readFileSync(new URL('../supabase/01-tao-bang-kk.sql', import.meta.url), 'utf8'));
   await pg.exec(readFileSync(new URL('../supabase/02-ton-dau-ky.sql', import.meta.url), 'utf8'));
   await pg.exec(readFileSync(new URL('../supabase/03-bao-lech.sql', import.meta.url), 'utf8'));
+  await pg.exec(readFileSync(new URL('../supabase/04-kiem-ton.sql', import.meta.url), 'utf8'));
   return pg;
 }
 export const toHttp = (app, db) => http.createServer(async (req, res) => {

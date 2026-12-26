@@ -334,3 +334,36 @@ test('chốt bù ngày quên chốt: quản lý, leader, tổng làm được, n
     assert.ok((await m('GET', '/api/audit')).data.some(a => a.what.includes('Chốt bù')));
   } finally { s.close(); }
 });
+
+test('kiểm tra tồn thực tế: đổi tồn, ghi chênh lệch riêng, sửa số cũ không làm lệch', async () => {
+  const s = await boot(); try {
+    const ld = await s.as('lead1'), nv = await s.as('nv1'), tong = await s.as('admin'), T = { 'x-branch': '1' };
+    assert.equal((await nv('GET', '/api/adjust')).status, 403);
+    assert.equal((await nv('POST', '/api/adjust', { items: [{ product_id: 1, actual: 1 }] })).status, 403);
+    assert.equal((await tong('GET', '/api/adjust')).status, 400); // tổng phải chọn chi nhánh
+    const view = (await ld('GET', '/api/adjust')).data.rows, p = view[0], pid = p.product_id;
+    const qtyNow = async () => (await ld('GET', '/api/stock')).data.rows.find(r => r.product_id === pid).qty;
+    const hist = async () => (await ld('GET', `/api/adjust/history?from=${today}&to=${today}`)).data;
+    const usage = async () => (await ld('GET', `/api/report/usage?from=2000-01-01&to=${today}`)).data.total;
+    const before = await usage();
+    await ld('POST', '/api/receipts', { items: [{ product_id: pid, qty: 5, price: 1000 }] });
+    const rid = (await ld('GET', `/api/receipts?from=${today}&to=${today}`)).data[0].id, book = p.book + 5;
+    assert.equal((await ld('POST', '/api/adjust', { items: [{ product_id: pid, actual: -1 }] })).status, 400);
+    assert.equal((await ld('POST', '/api/adjust', { items: [{ product_id: pid, actual: book - 2, staff: p.staff }] })).status, 200);
+    assert.equal(await qtyNow(), book - 2); assert.equal((await hist())[0].diff, -2); assert.equal(await usage(), before);
+    // sửa phiếu nhập làm trước lần kiểm: tồn theo số đếm thực tế giữ nguyên, chỉ chênh lệch đổi
+    await ld('POST', `/api/receipts/${rid}/edit`, { items: [{ product_id: pid, qty: 3, price: 1000 }] });
+    assert.equal(await qtyNow(), book - 2); assert.equal((await hist())[0].diff, 0);
+    // chốt kiểm kho sau đó: xuất dùng tính từ số đã chỉnh
+    const lines = (await ld('GET', '/api/check')).data.lines;
+    await ld('POST', '/api/check/save', { lines: lines.map(l => ({ product_id: l.product_id, actual: l.book })) });
+    assert.equal((await ld('POST', '/api/check/close')).status, 200);
+    assert.equal(await usage(), before); assert.equal(await qtyNow(), book - 2);
+    // kiểm sau khi chốt: không mở lại phiếu được; sửa số đếm cũ không đè số mới kiểm
+    assert.equal((await tong('POST', '/api/adjust', { items: [{ product_id: pid, actual: 1 }] }, T)).status, 200);
+    assert.equal((await ld('POST', '/api/check/reopen')).status, 409);
+    assert.equal((await ld('POST', '/api/check/edit', { date: today, product_id: pid, actual: book })).status, 200);
+    assert.equal(await qtyNow(), 1); assert.equal((await hist())[0].diff, 1 - book);
+    assert.ok((await ld('GET', '/api/audit')).data.some(a => a.what.startsWith('Kiểm tra tồn')));
+  } finally { s.close(); }
+});

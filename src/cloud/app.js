@@ -612,8 +612,15 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
   // Phiếu nhập/hủy phát sinh lúc ts đã được tính vào lần chốt đầu tiên sau đó (nếu có), chưa thì còn nằm ở tồn hiện tại.
   const absorbing = async (b, pid, ts) => await q1("select c.* from kk_closes c join kk_checks k on k.id = c.check_id where c.branch_id = ? and c.product_id = ? and k.closed_at >= ? order by k.closed_at limit 1", b, pid, ts);
   const stockOk = async (b, pid) => { const s = await q1('select * from kk_stock where branch_id = ? and product_id = ?', b, pid); if (s && avail(s) < 0) throw bad('Sửa như vậy thì tồn kho bị âm (đã có hàng hủy lấy từ số này)', 409); };
+  // Lần quản lý kiểm tồn đầu tiên sau mốc ts mà trước đó chưa có lần chốt nào: số đếm thực tế đã phản ánh đúng kho,
+  // nên sửa số cũ hơn chỉ đổi "sổ sách" (chênh lệch) của lần kiểm đó, không đổi tồn hiện tại hay xuất dùng.
+  const checkedAfter = async (b, pid, ts, delta) => {
+    const a = await q1("select a.id from kk_adjust a where a.branch_id = ? and a.product_id = ? and a.at >= ? and not exists (select 1 from kk_closes c join kk_checks k on k.id = c.check_id where c.branch_id = a.branch_id and c.product_id = a.product_id and k.closed_at > ? and k.closed_at < a.at) order by a.at, a.id limit 1", b, pid, ts, ts);
+    if (a) await run('update kk_adjust set book = book + ? where id = ?', delta, a.id);
+    return !!a;
+  };
   const shift = async (b, pid, ts, col, delta) => { // col: 'in_qty' (nhập) hoặc 'huy_qty' (hủy); số đếm thực tế giữ nguyên nên chỉ xuất dùng của lần chốt đó đổi
-    if (!delta) return; const c = await absorbing(b, pid, ts);
+    if (!delta || await checkedAfter(b, pid, ts, col === 'in_qty' ? delta : -delta)) return; const c = await absorbing(b, pid, ts);
     if (c) await run('update kk_closes set ' + col + ' = ?, used_qty = ? where check_id = ? and product_id = ?', r3(c[col] + delta), r3(c.used_qty + (col === 'in_qty' ? delta : -delta)), c.check_id, pid);
     else { const s = await q1('select * from kk_stock where branch_id = ? and product_id = ?', b, pid); if (!s) return; await run('update kk_stock set ' + col + ' = ? where branch_id = ? and product_id = ?', r3(s[col] + delta), b, pid); await stockOk(b, pid); }
   };
@@ -655,6 +662,7 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
     return await tx(async () => {
       const delta = r3(n - c.actual_qty); if (!delta) return { ok: true };
       await run('update kk_closes set actual_qty = ?, used_qty = ? where check_id = ? and product_id = ?', n, r3(c.used_qty - delta), c.check_id, pid);
+      if (await checkedAfter(b, pid, c.closed_at, delta)) { await audit(b, user, `Sửa số đếm ngày ${d}: ${c.name}`, String(c.actual_qty), String(n)); return { ok: true }; }
       const nx = await q1('select c.* from kk_closes c join kk_checks k on k.id = c.check_id where c.branch_id = ? and c.product_id = ? and k.closed_at > ? order by k.closed_at limit 1', b, pid, c.closed_at);
       if (nx) await run('update kk_closes set open_qty = ?, used_qty = ? where check_id = ? and product_id = ?', r3(nx.open_qty + delta), r3(nx.used_qty + delta), nx.check_id, pid);
       else { const s = await q1('select * from kk_stock where branch_id = ? and product_id = ?', b, pid); await run('update kk_stock set open_qty = ? where branch_id = ? and product_id = ?', r3(s.open_qty + delta), b, pid); await stockOk(b, pid); }
@@ -691,6 +699,40 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
 
   R('GET', '/api/audit', async ({ user, req, query }) => { needMgr(user); const ids = await scopeIds(user, req, query), br = await activeBranches();
     return (await q(`select a.*, u.name by_name from kk_audit a left join kk_users u on u.id = a.user_id where a.branch_id in (${inList(ids)}) order by a.id desc limit 200`)).map(x => ({ at: x.at, by: x.by_name || '', branch: br.find(b => b.id === x.branch_id)?.name || '', what: x.what, before: x.before_text, after: x.after_text })); });
+
+  // kiểm tra tồn thực tế: quản lý, leader, tổng đếm bất kỳ lúc nào; tồn đổi ngay, chênh lệch ghi riêng (không tính vào xuất dùng)
+  const noMissed = async b => { if ((await missedDays(b)).length) throw bad('Còn ngày quên chốt kiểm kho. Chốt bù ở mục Kiểm kho trước rồi mới kiểm tồn.', 409); };
+  R('GET', '/api/adjust', async ({ user, req, query }) => {
+    const b = await mgrBranch(user, req); await noMissed(b);
+    const [rows, draft, last] = await Promise.all([
+      stockRows([b], true),
+      q("select l.product_id, l.actual from kk_check_lines l join kk_checks k on k.id = l.check_id where k.branch_id = ? and k.date = ? and k.status <> 'chot'", b, todayStr()),
+      q("select distinct on (c.product_id) c.product_id, c.actual_qty, c.date, u.name from kk_closes c join kk_checks k on k.id = c.check_id left join kk_users u on u.id = k.closed_by where c.branch_id = ? order by c.product_id, k.closed_at desc", b),
+    ]);
+    const dm = new Map(draft.map(x => [x.product_id, x.actual])), lm = new Map(last.map(x => [x.product_id, x]));
+    return { branch_id: b, rows: rows.map(r => { const l = lm.get(r.product_id), has = dm.has(r.product_id);
+      return { product_id: r.product_id, code: r.code, name: r.name, unit: r.unit, category: r.category, book: r.qty, price: r.price, staff: has ? dm.get(r.product_id) : l?.actual_qty ?? null, staff_date: has ? todayStr() : l?.date || '', staff_by: has ? 'nháp' : l?.name || '' }; }) };
+  });
+  R('POST', '/api/adjust', async ({ user, req, body }) => {
+    const b = await mgrBranch(user, req); await noMissed(b);
+    const items = Array.isArray(body.items) ? body.items : []; if (!items.length || items.length > 1000) throw bad('Chưa nhập số thực tế nào');
+    const want = new Map(items.map(i => [int(i.product_id, 'hàng', { min: 1 }), { n: qty(i.actual, 'số thực tế', { min: 0 }), staff: i.staff === null || i.staff === undefined ? null : qty(i.staff, 'số nhân viên đếm', { min: 0 }), note: str(i.staff_note, 'ghi chú', 100, false) }])), pids = [...want.keys()];
+    return await tx(async () => {
+      const rows = await q('select s.*, p.price pprice, p.name, p.unit from kk_stock s join kk_products p on p.id = s.product_id where s.branch_id = ? and s.product_id = any(?::int[]) for update of s', b, pids);
+      if (rows.length !== pids.length) throw bad('Có mặt hàng chưa có trong kho', 404);
+      const at = now().toISOString(), a = rows.map(r => ({ r, book: avail(r), ...want.get(r.product_id) }));
+      await run(`insert into kk_adjust (branch_id, product_id, user_id, at, date, staff_qty, staff_note, book, actual, price)
+        select ?, u.pid, ?, ?, ?, u.sq, u.sn, u.bk, u.act, u.pr from unnest(?::int[], ?::double precision[], ?::text[], ?::double precision[], ?::double precision[], ?::bigint[]) as u(pid, sq, sn, bk, act, pr)`,
+        b, user.id, at, todayStr(), a.map(x => x.r.product_id), a.map(x => x.staff), a.map(x => x.note), a.map(x => x.book), a.map(x => x.n), a.map(x => priceOf(x.r)));
+      await run('update kk_stock s set open_qty = s.open_qty + u.d from unnest(?::int[], ?::double precision[]) as u(pid, d) where s.branch_id = ? and s.product_id = u.pid', a.map(x => x.r.product_id), a.map(x => r3(x.n - x.book)), b);
+      const diff = a.filter(x => r3(x.n - x.book));
+      await audit(b, user, `Kiểm tra tồn thực tế: ${a.length} mặt hàng, ${diff.length} lệch`, diff.map(x => `${x.r.name}: ${x.book} ${x.r.unit}`).join('; ') || 'khớp sổ sách', diff.map(x => `${x.r.name}: ${x.n} ${x.r.unit}`).join('; ') || 'khớp sổ sách');
+      return { ok: true, saved: a.length, diff: diff.length };
+    });
+  });
+  R('GET', '/api/adjust/history', async ({ user, req, query }) => { needMgr(user); const ids = await scopeIds(user, req, query), br = await activeBranches(), from = date(query.from, 'từ ngày'), to = date(query.to, 'đến ngày');
+    return (await q(`select a.*, p.code, p.name, p.unit, u.name by_name from kk_adjust a join kk_products p on p.id = a.product_id left join kk_users u on u.id = a.user_id where a.branch_id in (${inList(ids)}) and a.date between ? and ? order by a.id desc limit 2000`, from, to))
+      .map(x => ({ at: x.at, date: x.date, branch: br.find(b => b.id === x.branch_id)?.name || '', by: x.by_name || '', code: x.code, name: x.name, unit: x.unit, staff: x.staff_qty, staff_note: x.staff_note, book: x.book, actual: x.actual, diff: r3(x.actual - x.book), value: Math.round((x.actual - x.book) * x.price) })); });
 
   // tồn đầu kỳ: nhập được cả sau khi đã chốt, khi đó chỉ xuất dùng của lần chốt đầu tiên tính lại
   const hasClosed = async b => !!await q1("select 1 from kk_checks where branch_id = ? and status = 'chot'", b);
@@ -871,6 +913,7 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
   R('POST', '/api/check/reopen', async ({ user, req }) => { // mở lại chỉ khi là phiếu chốt gần nhất và chưa có nhập/hủy nào phát sinh sau đó
     const b = await mgrBranch(user, req), ck = await q1("select * from kk_checks where branch_id = ? and status = 'chot' order by date desc, id desc limit 1", b); if (!ck) throw bad('Chưa có phiếu nào đã chốt');
     if (await q1('select 1 from kk_receipts where branch_id = ? and created_at > ?', b, ck.closed_at) || await q1("select 1 from kk_waste where branch_id = ? and status = 'duyet' and decided_at > ?", b, ck.closed_at)) throw bad('Đã có nhập hàng hoặc duyệt hủy sau khi chốt nên không mở lại được', 409);
+    if (await q1('select 1 from kk_adjust where branch_id = ? and at > ?', b, ck.closed_at)) throw bad('Đã kiểm tra tồn thực tế sau khi chốt nên không mở lại được. Sửa số đếm bằng nút bút chì.', 409);
     return await tx(async () => { for (const c of await q('select * from kk_closes where check_id = ?', ck.id)) await run('update kk_stock set open_qty = ?, in_qty = ?, huy_qty = ? where branch_id = ? and product_id = ?', c.open_qty, c.in_qty, c.huy_qty, b, c.product_id);
       await run('delete from kk_closes where check_id = ?', ck.id); await run("update kk_checks set status = 'mo', closed_by = null, closed_at = null where id = ?", ck.id); return { ok: true, date: ck.date }; });
   });
@@ -1037,7 +1080,7 @@ export function createApp({ demo = false, syncSecret = '', sessionSecret = '', k
         const route = exact ? { r: exact, m: { groups: {} } } : paramRoutes.map(r => r.method === M && { r, m: r.re.exec(P) }).find(x => x && x.m);
         if (!route) throw bad('Không tìm thấy', 404);
         let body = {};
-        if (M === 'POST') { const maxBody = ['/api/opening', '/api/plan', '/api/check/save'].includes(P) ? 1_000_000 : 100e3; body = await readBody(request, maxBody); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
+        if (M === 'POST') { const maxBody = ['/api/opening', '/api/plan', '/api/check/save', '/api/adjust'].includes(P) ? 1_000_000 : 100e3; body = await readBody(request, maxBody); const origin = request.headers.get('origin'); if (origin && new URL(origin).host !== url.host) throw bad('Nguồn gửi không hợp lệ', 403); }
         const hdr = new Headers(), res = { setHeader: (k, v) => hdr.append(k, v) };
         const isSession = P === '/api/auth/session' && M === 'GET';
         const forceDb = P === '/api/auth/me' || isSession || P === '/api/auth/password';

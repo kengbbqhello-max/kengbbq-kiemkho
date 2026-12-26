@@ -221,7 +221,7 @@ async function kiemKho(el, signal) {
 // ================= TỒN KHO =================
 async function tonKho(el, signal) {
   const d = await api('/api/stock', { signal }), mgr = me.mgr, grouped = multi();
-  el.innerHTML = `<div class="page-head"><div><h1>Tồn kho</h1><div class="upd">${mgr ? 'Trị giá tính bằng giá nhập (giá bán của Kho Tổng trên bill hoặc nhập tay)' : 'Số lượng tồn theo sổ sách'}</div></div>${mgr ? '<div class="row" style="flex:0 0 auto"><a href="#/ton-dau" class="badge accent" style="align-self:center;padding:10px 14px">Nhập tồn đầu kỳ</a><a href="#/lich-su" style="align-self:center">Lịch sử sửa</a><button id="xl">Xuất Excel</button></div>' : ''}</div>
+  el.innerHTML = `<div class="page-head"><div><h1>Tồn kho</h1><div class="upd">${mgr ? 'Trị giá tính bằng giá nhập (giá bán của Kho Tổng trên bill hoặc nhập tay)' : 'Số lượng tồn theo sổ sách'}</div></div>${mgr ? '<div class="row" style="flex:0 0 auto"><a href="#/ton-dau" class="badge accent" style="align-self:center;padding:10px 14px">Nhập tồn đầu kỳ</a><a href="#/kiem-ton" class="badge accent" style="align-self:center;padding:10px 14px">Kiểm tra tồn</a><a href="#/lich-su" style="align-self:center">Lịch sử sửa</a><button id="xl">Xuất Excel</button></div>' : ''}</div>
     ${mgr ? `<div class="kpis"><div class="tile accent"><div class="kh">${gi('cash')}<span>Tổng trị giá tồn kho</span></div><div class="big">${vnd(d.total_value)}</div><div class="muted">${d.rows.length} dòng hàng</div></div></div>
       ${d.by_branch.length > 1 ? `<div class="card"><h2>${gi('store')} Theo chi nhánh</h2><div class="table-wrap"><table><thead><tr><th>Chi nhánh</th><th class="num">Số mặt hàng</th><th class="num">Trị giá tồn</th></tr></thead><tbody>${d.by_branch.map(b => `<tr><td><b>${esc(b.name)}</b></td><td class="num">${b.items}</td><td class="num">${vnd(b.value)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}` : ''}
     <div class="card"><div class="table-wrap"><table><thead><tr>${grouped ? '<th>Chi nhánh</th>' : ''}<th>Mặt hàng</th><th class="num">Tồn</th><th class="num">Tồn min</th>${mgr ? '<th class="num">Giá nhập</th><th class="num">Trị giá</th>' : ''}</tr></thead>
@@ -264,6 +264,45 @@ async function tonDau(el, signal) {
     const changed = trs().filter(tr => ['q', 'p'].some(k => box(tr, k).value !== box(tr, k).dataset.v)); if (!changed.length) return toast('Chưa có thay đổi nào để lưu');
     const r = await post('/api/opening', { items: changed.map(tr => ({ product_id: Number(tr.dataset.p), qty: box(tr, 'q').value, price: box(tr, 'p').value })) });
     toast(`Đã lưu ${r.saved} dòng${r.cleared ? `, bỏ ${r.cleared} dòng` : ''}`); await tonDau(el);
+  });
+}
+
+// ================= KIỂM TRA TỒN THỰC TẾ (quản lý, leader, tổng) =================
+let aFrom = '', aTo = '';
+async function kiemTon(el, signal) {
+  const head = sub => `<div class="page-head"><div><h1>Kiểm tra tồn thực tế</h1><div class="upd">${sub}</div></div><a href="#/ton-kho">← Tồn kho</a></div>`;
+  const one = !multi() || (localStorage.getItem('nv-branch') || 'all') !== 'all', t = today(), from = aFrom || addDays(t, -29), to = aTo || t;
+  let block = '';
+  const [d, list] = await Promise.all([
+    one ? api('/api/adjust', { signal }).catch(e => { if (e?.name === 'AbortError') throw e; block = e.message; return null; }) : null,
+    api(`/api/adjust/history?from=${from}&to=${to}`, { signal }),
+  ]);
+  const diffText = x => x > 0 ? `Dư ${num(x)}` : x < 0 ? `Thiếu ${num(-x)}` : 'Khớp', diffCls = x => x < 0 ? 'bad' : x > 0 ? 'ok' : '';
+  el.innerHTML = head('Đếm lúc nào cũng được. Món để trống giữ nguyên. Lưu xong tồn kho đổi ngay.') + (d
+    ? `<div class="notice">${ic('alert')} Chênh lệch = Thực tế − Sổ sách. Sổ sách chưa trừ hàng đã dùng từ lần chốt gần nhất, nên đếm giữa ca thì phần đã bán sẽ hiện là thiếu. Nên đếm trước giờ bán hoặc sau khi chốt.</div>
+      <input type="search" id="find" placeholder="Tìm sản phẩm theo tên hoặc mã…" aria-label="Tìm sản phẩm" autocomplete="off" style="margin:0 0 10px">
+      <div class="card"><div class="table-wrap"><table class="opening"><thead><tr><th>Mặt hàng</th><th class="num">NV đếm</th><th class="num">Sổ sách</th><th class="num">Thực tế</th><th class="num">Chênh lệch</th></tr></thead><tbody>${grouped_(d.rows, r => `<tr data-p="${r.product_id}"><td><b>${esc(r.name)}</b> <span class="muted">${esc(r.code)} · ${esc(r.unit)}</span></td>
+        <td class="num" data-l="NV đếm">${r.staff === null ? '—' : `${num(r.staff)}<div class="muted">${dmy(r.staff_date)} ${esc(r.staff_by)}</div>`}</td><td class="num" data-l="Sổ sách">${num(r.book)}</td>
+        <td class="num" data-l="Thực tế"><input class="plan" type="number" step="any" min="0" inputmode="decimal" aria-label="Thực tế ${esc(r.name)}"></td><td class="num" data-l="Chênh lệch"><span class="df">—</span></td></tr>`, c => `<tr class="cat"><td colspan="5">${esc(c)}</td></tr>`) || '<tr><td colspan="5" class="empty">Kho chưa có hàng.</td></tr>'}</tbody></table></div>
+        <div class="row" style="margin-top:14px;justify-content:space-between;align-items:center"><span class="muted" id="sum"></span><button class="primary" id="sv" style="flex:0 0 auto">${ic('save')} Lưu và cập nhật tồn</button></div></div>`
+    : `<div class="card empty">${one ? esc(block) : 'Hãy chọn một chi nhánh ở thanh <b>Chi nhánh</b> phía trên để kiểm tồn.'}</div>`)
+    + `<div class="card"><h2>${gi('table')} Lịch sử chênh lệch</h2><div class="toolbar"><input type="date" id="f1" value="${from}" max="${t}" aria-label="Từ ngày"><input type="date" id="f2" value="${to}" max="${t}" aria-label="Đến ngày">${list.length ? '<button id="xl">Xuất Excel</button>' : ''}</div>
+      <div class="table-wrap"><table><thead><tr><th>Lúc kiểm</th><th>Mặt hàng</th><th class="num">NV đếm</th><th class="num">Sổ sách</th><th class="num">Thực tế</th><th class="num">Chênh lệch</th><th class="num">Giá trị</th></tr></thead><tbody>${list.map(x => `<tr><td>${dmy(x.date)} ${hm(x.at)}<div class="muted">${esc(x.by)}${multi() ? ' · ' + esc(x.branch) : ''}</div></td><td><b>${esc(x.name)}</b></td><td class="num">${x.staff === null ? '—' : num(x.staff)}</td><td class="num">${num(x.book)}</td><td class="num">${num(x.actual)} ${esc(x.unit)}</td><td class="num"><span class="badge ${diffCls(x.diff)}">${diffText(x.diff)}</span></td><td class="num">${vnd(x.value)}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">Chưa có lần kiểm nào trong kỳ.</td></tr>'}</tbody></table></div></div>`;
+  $('#f1', el).onchange = e => { aFrom = e.target.value; kiemTon(el); }; $('#f2', el).onchange = e => { aTo = e.target.value; kiemTon(el); };
+  $('#xl', el)?.addEventListener('click', () => xlsx(`chenh-lech-ton-${from}_${to}.xlsx`, [sheet('Chenh_lech', [['Ngày', 'date'], ['Giờ', 'text'], ['Chi nhánh', 'text'], ['Người kiểm', 'text'], ['Mã', 'text'], ['Mặt hàng', 'text'], ['Đơn vị', 'text'], ['NV đếm', 'qty'], ['Sổ sách', 'qty'], ['Thực tế', 'qty'], ['Chênh lệch', 'qty'], ['Giá trị', 'money']],
+    list.map(x => [x.date, hm(x.at), x.branch, x.by, x.code, x.name, x.unit, x.staff ?? '', x.book, x.actual, x.diff, x.value]))]));
+  if (!d) return;
+  const trs = $$('tr[data-p]', el), rowOf = tr => d.rows.find(r => r.product_id === Number(tr.dataset.p)), filled = () => trs.filter(tr => $('input', tr).value !== '');
+  const sum = () => { const f = filled(), v = f.reduce((s, tr) => s + (Number($('input', tr).value) - rowOf(tr).book) * rowOf(tr).price, 0); $('#sum', el).textContent = f.length ? `${f.length} món đã nhập · chênh lệch ${vnd(Math.round(v))}` : 'Chưa nhập món nào'; };
+  trs.forEach(tr => { const r = rowOf(tr), inp = $('input', tr), df = $('.df', tr); inp.oninput = () => { const x = inp.value === '' ? null : Math.round((Number(inp.value) - r.book) * 1000) / 1000; df.textContent = x === null ? '—' : diffText(x); df.className = 'df' + (x === null ? '' : ' badge ' + diffCls(x)); sum(); }; });
+  sum();
+  const bare = s => String(s).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/đ/g, 'd');
+  $('#find', el).oninput = e => { const q = bare(e.target.value.trim()); trs.forEach(tr => { const r = rowOf(tr); tr.hidden = !bare(`${r.name} ${r.code}`).includes(q); }); $$('tr.cat', el).forEach(h => { let n = h.nextElementSibling; while (n && !n.matches('.cat') && n.hidden) n = n.nextElementSibling; h.hidden = !n || n.matches('.cat'); }); };
+  $('#sv', el).onclick = safe(async () => {
+    const items = filled().map(tr => { const r = rowOf(tr); return { product_id: r.product_id, actual: $('input', tr).value, staff: r.staff, staff_note: r.staff === null ? '' : `${r.staff_date} ${r.staff_by}` }; });
+    if (!items.length) return toast('Chưa nhập số thực tế nào');
+    if (!(await confirmBox(`Cập nhật tồn kho ${items.length} món theo số thực tế?`))) return;
+    const r = await post('/api/adjust', { items }); toast(`Đã cập nhật ${r.saved} món, ${r.diff} món lệch`); await kiemTon(el);
   });
 }
 
@@ -348,7 +387,7 @@ async function sanPham(el, signal) {
 
 // ================= KHUNG TRANG, ĐĂNG NHẬP =================
 const ITEMS = [{ id: 'tong-quan', label: 'Tổng quan', icon: 'chart', fn: tongQuan, mgr: true }, { id: 'nhap-hang', label: 'Nhập hàng', icon: 'inbox', fn: nhapHang }, { id: 'can-nhap', label: 'Cần nhập hàng', short: 'Cần nhập', icon: 'truck', fn: canNhap, mgr: true }, { id: 'kiem-kho', label: 'Kiểm kho', icon: 'clipboard', fn: kiemKho },
-  { id: 'huy-hang', label: 'Hủy hàng', icon: 'alert', fn: huyHang }, { id: 'ton-kho', label: 'Tồn kho', icon: 'box', fn: tonKho, mgr: true }, { id: 'xuat-dung', label: 'Xuất dùng', icon: 'table', fn: xuatDung, mgr: true }, { id: 'san-pham', label: 'Sản phẩm', icon: 'tag', fn: sanPham, mgr: true }, { id: 'ton-dau', label: 'Tồn đầu kỳ', icon: 'box', fn: tonDau, mgr: true, hidden: true }, { id: 'lich-su', label: 'Lịch sử sửa', icon: 'table', fn: lichSu, mgr: true, hidden: true }];
+  { id: 'huy-hang', label: 'Hủy hàng', icon: 'alert', fn: huyHang }, { id: 'ton-kho', label: 'Tồn kho', icon: 'box', fn: tonKho, mgr: true }, { id: 'xuat-dung', label: 'Xuất dùng', icon: 'table', fn: xuatDung, mgr: true }, { id: 'san-pham', label: 'Sản phẩm', icon: 'tag', fn: sanPham, mgr: true }, { id: 'ton-dau', label: 'Tồn đầu kỳ', icon: 'box', fn: tonDau, mgr: true, hidden: true }, { id: 'lich-su', label: 'Lịch sử sửa', icon: 'table', fn: lichSu, mgr: true, hidden: true }, { id: 'kiem-ton', label: 'Kiểm tra tồn', icon: 'box', fn: kiemTon, mgr: true, hidden: true }];
 
 const clearCache = () => {
   clearAllClientCache();
